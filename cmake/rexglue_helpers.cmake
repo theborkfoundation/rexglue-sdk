@@ -130,6 +130,19 @@ function(rexglue_configure_target target_name)
                 )
             endif()
         endforeach()
+    elseif(UNIX)
+        # Linux: mirror the macOS staging so the $ORIGIN rpath above resolves
+        # librexruntime.so next to the host binary without an install step.
+        foreach(_rexglue_runtime_lib rex::runtime rexruntime rex::TracyClient TracyClient)
+            if(TARGET ${_rexglue_runtime_lib})
+                add_custom_command(TARGET ${target_name} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:${_rexglue_runtime_lib}>
+                        $<TARGET_FILE_DIR:${target_name}>
+                    VERBATIM
+                )
+            endif()
+        endforeach()
     endif()
 
     if(WIN32)
