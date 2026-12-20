@@ -59,6 +59,14 @@ class GlesTextureCache final : public TextureCache {
     uint32_t uploaded_level_mask() const { return uploaded_level_mask_; }
     void MarkLevelUploaded(uint32_t level) { uploaded_level_mask_ |= (1u << level); }
     void SetUploadedLevelCount(uint32_t level_count);
+    // Actual uploaded base level dimensions (may be smaller than the guest
+    // texture dimensions when GLES_MAX_TEXTURE_SIZE decode downscaling is on).
+    uint32_t base_width() const { return base_width_; }
+    uint32_t base_height() const { return base_height_; }
+    void SetBaseSize(uint32_t width, uint32_t height) {
+      base_width_ = width;
+      base_height_ = height;
+    }
     // Texture::SetHostMemoryUsage is protected; expose it for the cache.
     void SetHostMemoryUsageFromCache(uint64_t usage) { SetHostMemoryUsage(usage); }
 
@@ -66,6 +74,8 @@ class GlesTextureCache final : public TextureCache {
     GLenum target_ = 0;
     GLuint name_ = 0;
     uint32_t uploaded_level_mask_ = 0;
+    uint32_t base_width_ = 0;
+    uint32_t base_height_ = 0;
   };
 
   GlesTextureCache(const RegisterFile& register_file, SharedMemory& shared_memory,
@@ -110,6 +120,11 @@ class GlesTextureCache final : public TextureCache {
   static void ApplySwizzle(GLenum target, uint32_t host_swizzle);
 
   bool IsSupportedTextureFormat(xenos::TextureFormat format) const;
+
+  uint32_t max_decoded_texture_size() const { return max_decoded_texture_size_; }
+  // Dynamically change the decode cap for adaptive quality; clears cached
+  // textures so subsequent loads respect the new cap.
+  void SetMaxDecodedTextureSize(uint32_t max_size);
 
   void ClearCache() override;
   void CompletedSubmissionUpdated() {}

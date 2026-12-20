@@ -70,6 +70,14 @@ GLenum DepthFormatToGL(xenos::DepthRenderTargetFormat format) {
   }
 }
 
+inline uint32_t ScaleDownFloor(uint32_t value, uint32_t downscale) {
+  return value / downscale;
+}
+
+inline uint32_t ScaleDownCeil(uint32_t value, uint32_t downscale) {
+  return (value + downscale - 1) / downscale;
+}
+
 }  // namespace
 
 GlesRenderTargetCache::GlesRenderTargetCache(const RegisterFile& register_file,
@@ -94,6 +102,19 @@ bool GlesRenderTargetCache::Initialize() {
     REXGPU_ERROR("GLES render target cache: glGenFramebuffers failed");
     return false;
   }
+  if (const char* downscale_env = getenv("GLES_RENDER_DOWNSCALE")) {
+    const int requested = atoi(downscale_env);
+    if (requested >= 4) {
+      render_downscale_ = 4;
+    } else if (requested >= 2) {
+      render_downscale_ = 2;
+    } else {
+      render_downscale_ = 1;
+    }
+  }
+  if (render_downscale_ > 1) {
+    REXGPU_INFO("GLES render target cache: internal render resolution downscale {}x", render_downscale_);
+  }
   InitializeCommon();
   REXGPU_INFO("GLES render target cache: max render target {}x{}", max_width_, max_height_);
   return true;
@@ -108,6 +129,10 @@ void GlesRenderTargetCache::Shutdown() {
   if (gpu_resolve_texture_) {
     GetFunctions().DeleteTextures(1, &gpu_resolve_texture_);
     gpu_resolve_texture_ = 0;
+  }
+  if (gpu_resolve_sampler_) {
+    GetFunctions().DeleteSamplers(1, &gpu_resolve_sampler_);
+    gpu_resolve_sampler_ = 0;
   }
   if (gpu_resolve_vao_) {
     GetFunctions().DeleteVertexArrays(1, &gpu_resolve_vao_);
@@ -135,6 +160,7 @@ void GlesRenderTargetCache::ClearCache() {
   last_update_color_texture_ = 0;
   last_update_depth_texture_ = 0;
   draw_width_ = draw_height_ = 0;
+  draw_pixel_width_ = draw_pixel_height_ = 0;
   gpu_resolved_valid_ = false;
   bound_color_texture_ = 0;
   bound_depth_texture_ = 0;
@@ -163,7 +189,10 @@ void GlesRenderTargetCache::DestroyRenderTarget(GlesRenderTarget* render_target)
 RenderTargetCache::RenderTarget* GlesRenderTargetCache::CreateRenderTarget(RenderTargetKey key) {
   const uint32_t width = key.GetWidth();
   const uint32_t height = GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples);
-  if (!width || !height || width > max_width_ || height > max_height_) {
+  const uint32_t pixel_width = std::max(1u, ScaleDownCeil(width, render_downscale_));
+  const uint32_t pixel_height = std::max(1u, ScaleDownCeil(height, render_downscale_));
+  if (!width || !height || width > max_width_ || height > max_height_ ||
+      pixel_width > max_width_ || pixel_height > max_height_) {
     return nullptr;
   }
 
@@ -191,13 +220,14 @@ RenderTargetCache::RenderTarget* GlesRenderTargetCache::CreateRenderTarget(Rende
     const uint64_t target_bit = uint64_t(1) << (key.resource_format & 63);
     if (!(logged_targets & target_bit)) {
       logged_targets |= target_bit;
-      REXGPU_INFO("GLES render target: {} ({}x{}, internal 0x{:X}, {}x MSAA)", key.GetDebugName(),
-                  width, height, uint32_t(internal_format), uint32_t(key.msaa_samples) + 1);
+      REXGPU_INFO("GLES render target: {} ({}x{}, pixel {}x{}, internal 0x{:X}, {}x MSAA)",
+                  key.GetDebugName(), width, height, pixel_width, pixel_height,
+                  uint32_t(internal_format), uint32_t(key.msaa_samples) + 1);
     }
   }
 
-  GlesRenderTarget* render_target =
-      new GlesRenderTarget(key, width, height, key.is_depth, internal_format, attachment);
+  GlesRenderTarget* render_target = new GlesRenderTarget(
+      key, width, height, pixel_width, pixel_height, key.is_depth, internal_format, attachment);
   GetFunctions().GenTextures(1, &render_target->texture);
   if (!render_target->texture) {
     delete render_target;
@@ -220,16 +250,16 @@ RenderTargetCache::RenderTarget* GlesRenderTargetCache::CreateRenderTarget(Rende
     format = GL_RGBA;
     type = GL_FLOAT;
   }
-  GetFunctions().TexImage2D(GL_TEXTURE_2D, 0, GLint(internal_format), GLsizei(width), GLsizei(height), 0,
-                   format, type, nullptr);
+  GetFunctions().TexImage2D(GL_TEXTURE_2D, 0, GLint(internal_format), GLsizei(pixel_width),
+                            GLsizei(pixel_height), 0, format, type, nullptr);
   {
     const GLenum texture_error = GetFunctions().GetError();
     if (texture_error != GL_NO_ERROR) {
       REXGPU_ERROR(
-          "GLES render target cache: texture allocation failed (0x{:X}) for {}x{} {} "
+          "GLES render target cache: texture allocation failed (0x{:X}) for {}x{} (pixel {}x{}) {} "
           "(internal 0x{:X}, format 0x{:X}, type 0x{:X})",
-          uint32_t(texture_error), width, height, key.GetDebugName(), uint32_t(internal_format),
-          uint32_t(format), uint32_t(type));
+          uint32_t(texture_error), width, height, pixel_width, pixel_height,
+          key.GetDebugName(), uint32_t(internal_format), uint32_t(format), uint32_t(type));
     }
   }
   GetFunctions().TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -250,7 +280,8 @@ RenderTargetCache::RenderTarget* GlesRenderTargetCache::CreateRenderTarget(Rende
     return nullptr;
   }
 
-  REXGPU_DEBUG("GLES render target cache: created {}x{} {} render target ({})", width, height,
+  REXGPU_DEBUG("GLES render target cache: created {}x{} (pixel {}x{}) {} render target ({})",
+               width, height, pixel_width, pixel_height,
                key.is_depth ? "depth" : "color", key.GetDebugName());
   return render_target;
 }
@@ -300,12 +331,21 @@ bool GlesRenderTargetCache::PerformTransfers() {
         }
         // Transfers copy EDRAM tiles between host render targets. Both are
         // stored in the same Y-mirrored convention, so the same rectangle works
-        // for the source and the destination.
-        const GLint x0 = GLint(rectangle.x_pixels);
-        const GLint y0 = GLint(rectangle.y_pixels);
-        const GLint x1 = GLint(rectangle.x_pixels + rectangle.width_pixels);
-        const GLint y1 = GLint(rectangle.y_pixels + rectangle.height_pixels);
-        GetFunctions().BlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, blit_mask, GL_NEAREST);
+        // for the source and the destination. Convert guest pixels to the
+        // scaled render target resolution.
+        const uint32_t ds = render_downscale_;
+        const uint32_t x0 = std::min(ScaleDownFloor(rectangle.x_pixels, ds), dest->pixel_width);
+        const uint32_t y0 = std::min(ScaleDownFloor(rectangle.y_pixels, ds), dest->pixel_height);
+        const uint32_t x1 = std::min(ScaleDownCeil(rectangle.x_pixels + rectangle.width_pixels, ds),
+                                     dest->pixel_width);
+        const uint32_t y1 = std::min(ScaleDownCeil(rectangle.y_pixels + rectangle.height_pixels, ds),
+                                     dest->pixel_height);
+        if (x1 <= x0 || y1 <= y0) {
+          continue;
+        }
+        GetFunctions().BlitFramebuffer(GLint(x0), GLint(y0), GLint(x1), GLint(y1),
+                                       GLint(x0), GLint(y0), GLint(x1), GLint(y1), blit_mask,
+                                       GL_NEAREST);
       }
       GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
       GetFunctions().BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -320,6 +360,8 @@ void GlesRenderTargetCache::BindDrawFramebuffer(RenderTarget* const* render_targ
   GLuint depth_texture = 0;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t pixel_width = 0;
+  uint32_t pixel_height = 0;
   if (render_targets) {
     auto* depth = static_cast<GlesRenderTarget*>(render_targets[0]);
     auto* color = static_cast<GlesRenderTarget*>(render_targets[1]);
@@ -327,18 +369,24 @@ void GlesRenderTargetCache::BindDrawFramebuffer(RenderTarget* const* render_targ
       color_texture = color->texture;
       width = color->width;
       height = color->height;
+      pixel_width = color->pixel_width;
+      pixel_height = color->pixel_height;
     }
     if (depth) {
       depth_texture = depth->texture;
       if (!width) {
         width = depth->width;
         height = depth->height;
+        pixel_width = depth->pixel_width;
+        pixel_height = depth->pixel_height;
       }
     }
   }
 
   draw_width_ = width;
   draw_height_ = height;
+  draw_pixel_width_ = pixel_width;
+  draw_pixel_height_ = pixel_height;
   last_update_color_texture_ = color_texture;
   last_update_color_width_ = width;
   last_update_color_height_ = height;
@@ -400,29 +448,76 @@ void GlesRenderTargetCache::ReadRenderTargetPixels(GlesRenderTarget& render_targ
                                                    uint32_t guest_y, uint32_t width,
                                                    uint32_t height, uint8_t* dest,
                                                    uint32_t dest_stride) {
-  // Guest row 0 is stored at GL row (height - 1), so read the mirrored block and
-  // flip it while copying into the destination. One ReadPixels for the whole
-  // block: a per-row readback is a synchronous round trip each, which costs more
-  // than the entire rest of the frame on ANGLE/Metal.
-  const uint32_t gl_y_base = render_target.height - (guest_y + height);
-  const size_t readback_bytes = size_t(width) * height * 4;
-  resolve_row_.resize(readback_bytes);
+  // Guest row 0 is stored at GL row (pixel_height - ...), so read the mirrored
+  // block and flip it while copying into the destination. One ReadPixels for the
+  // whole block: a per-row readback is a synchronous round trip each, which
+  // costs more than the entire rest of the frame on ANGLE/Metal.
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, render_target.framebuffer);
   GetFunctions().PixelStorei(GL_PACK_ALIGNMENT, 1);
-  const std::chrono::steady_clock::time_point readback_start =
-      std::chrono::steady_clock::now();
-  GetFunctions().ReadPixels(GLint(guest_x), GLint(gl_y_base), GLsizei(width), GLsizei(height),
-                            GL_RGBA, GL_UNSIGNED_BYTE, resolve_row_.data());
+  const auto readback_start = std::chrono::steady_clock::now();
+  ++g_resolve_readback_calls;
+  g_resolve_readback_bytes += size_t(width) * height * 4;
+  if (render_downscale_ == 1) {
+    const uint32_t gl_y_base = render_target.pixel_height - (guest_y + height);
+    resolve_row_.resize(size_t(width) * height * 4);
+    GetFunctions().ReadPixels(GLint(guest_x), GLint(gl_y_base), GLsizei(width), GLsizei(height),
+                              GL_RGBA, GL_UNSIGNED_BYTE, resolve_row_.data());
+    g_resolve_readback_seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - readback_start).count();
+    for (uint32_t row = 0; row < height; ++row) {
+      // The guest k_8_8_8_8 format is D3D A8R8G8B8, stored as B, G, R, A bytes.
+      const uint8_t* source_row = resolve_row_.data() + size_t(height - 1 - row) * width * 4;
+      uint8_t* dest_row = dest + size_t(row) * dest_stride;
+      for (uint32_t x = 0; x < width; ++x) {
+        const uint8_t* source = source_row + size_t(x) * 4;
+        uint8_t* out = dest_row + size_t(x) * 4;
+        out[0] = source[2];
+        out[1] = source[1];
+        out[2] = source[0];
+        out[3] = source[3];
+      }
+    }
+    GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    return;
+  }
+
+  // Downscaled render target: read the smaller pixel block and nearest-upsample
+  // it into the guest-sized resolve dump.
+  const uint32_t ds = render_downscale_;
+  const uint32_t sx0 = std::min(guest_x / ds, render_target.pixel_width);
+  const uint32_t sy0 = std::min(guest_y / ds, render_target.pixel_height);
+  const uint32_t sx1 =
+      std::min(ScaleDownCeil(guest_x + width, ds), render_target.pixel_width);
+  const uint32_t sy1 =
+      std::min(ScaleDownCeil(guest_y + height, ds), render_target.pixel_height);
+  if (!width || !height || sx1 <= sx0 || sy1 <= sy0) {
+    g_resolve_readback_seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - readback_start).count();
+    GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    return;
+  }
+  const uint32_t scaled_width = sx1 - sx0;
+  const uint32_t scaled_height = sy1 - sy0;
+  resolve_row_.resize(size_t(scaled_width) * scaled_height * 4);
+  const uint32_t gl_y_base = render_target.pixel_height - sy1;
+  GetFunctions().ReadPixels(GLint(sx0), GLint(gl_y_base), GLsizei(scaled_width),
+                            GLsizei(scaled_height), GL_RGBA, GL_UNSIGNED_BYTE,
+                            resolve_row_.data());
   g_resolve_readback_seconds += std::chrono::duration<double>(
       std::chrono::steady_clock::now() - readback_start).count();
-  ++g_resolve_readback_calls;
-  g_resolve_readback_bytes += readback_bytes;
   for (uint32_t row = 0; row < height; ++row) {
-    // The guest k_8_8_8_8 format is D3D A8R8G8B8, stored as B, G, R, A bytes.
-    const uint8_t* source_row = resolve_row_.data() + size_t(height - 1 - row) * width * 4;
+    const uint32_t guest_y_abs = guest_y + row;
+    const uint32_t sy = guest_y_abs / ds;
+    const uint32_t source_row_index =
+        sy < sy1 ? (sy1 - 1 - sy) : 0;
+    const uint8_t* source_row =
+        resolve_row_.data() + size_t(source_row_index) * scaled_width * 4;
     uint8_t* dest_row = dest + size_t(row) * dest_stride;
     for (uint32_t x = 0; x < width; ++x) {
-      const uint8_t* source = source_row + size_t(x) * 4;
+      const uint32_t sx = (guest_x + x) / ds;
+      const uint32_t source_x =
+          sx >= sx0 && sx < sx1 ? (sx - sx0) : (sx < sx0 ? 0 : scaled_width - 1);
+      const uint8_t* source = source_row + size_t(source_x) * 4;
       uint8_t* out = dest_row + size_t(x) * 4;
       out[0] = source[2];
       out[1] = source[1];
@@ -479,6 +574,15 @@ void main() {
       gl.AttachShader(gpu_resolve_program_, vs);
       gl.AttachShader(gpu_resolve_program_, fs);
       gl.LinkProgram(gpu_resolve_program_);
+    }
+    if (!gpu_resolve_sampler_) {
+      gl.GenSamplers(1, &gpu_resolve_sampler_);
+      if (gpu_resolve_sampler_) {
+        gl.SamplerParameteri(gpu_resolve_sampler_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl.SamplerParameteri(gpu_resolve_sampler_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl.SamplerParameteri(gpu_resolve_sampler_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.SamplerParameteri(gpu_resolve_sampler_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      }
     }
     gl.DeleteShader(vs);
     gl.DeleteShader(fs);
@@ -602,7 +706,8 @@ bool GlesRenderTargetCache::RenderGpuResolveCopy(GLuint source_texture, uint32_t
     gl.UseProgram(gpu_resolve_program_);
     gl.ActiveTexture(GLenum(GL_TEXTURE0 + kScratchTextureUnit));
     gl.BindTexture(GL_TEXTURE_2D, source_texture);
-    gl.BindSampler(kScratchTextureUnit, 0);
+    gl.BindSampler(kScratchTextureUnit,
+                   render_downscale_ > 1 ? gpu_resolve_sampler_ : GLuint(0));
     if (gpu_resolve_u_src_ >= 0) {
       gl.Uniform1i(gpu_resolve_u_src_, GLint(kScratchTextureUnit));
     }
@@ -906,14 +1011,20 @@ bool GlesRenderTargetCache::ResolveClear(const draw_util::ResolveInfo& resolve_i
       GetFunctions().BindFramebuffer(GL_DRAW_FRAMEBUFFER, dest->framebuffer);
       for (uint32_t r = 0; r < rectangle_count; ++r) {
         const Transfer::Rectangle& rectangle = rectangles[r];
-        GetFunctions().BlitFramebuffer(GLint(rectangle.x_pixels), GLint(rectangle.y_pixels),
-                              GLint(rectangle.x_pixels + rectangle.width_pixels),
-                              GLint(rectangle.y_pixels + rectangle.height_pixels),
-                              GLint(rectangle.x_pixels), GLint(rectangle.y_pixels),
-                              GLint(rectangle.x_pixels + rectangle.width_pixels),
-                              GLint(rectangle.y_pixels + rectangle.height_pixels),
-                              dest->is_depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
-                              GL_NEAREST);
+        const uint32_t ds = render_downscale_;
+        const uint32_t x0 = std::min(ScaleDownFloor(rectangle.x_pixels, ds), dest->pixel_width);
+        const uint32_t y0 = std::min(ScaleDownFloor(rectangle.y_pixels, ds), dest->pixel_height);
+        const uint32_t x1 = std::min(ScaleDownCeil(rectangle.x_pixels + rectangle.width_pixels, ds),
+                                     dest->pixel_width);
+        const uint32_t y1 = std::min(ScaleDownCeil(rectangle.y_pixels + rectangle.height_pixels, ds),
+                                     dest->pixel_height);
+        if (x1 <= x0 || y1 <= y0) {
+          continue;
+        }
+        GetFunctions().BlitFramebuffer(GLint(x0), GLint(y0), GLint(x1), GLint(y1),
+                                       GLint(x0), GLint(y0), GLint(x1), GLint(y1),
+                                       dest->is_depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
+                                       GL_NEAREST);
       }
       GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
       GetFunctions().BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -922,14 +1033,24 @@ bool GlesRenderTargetCache::ResolveClear(const draw_util::ResolveInfo& resolve_i
 
   auto* color_target = static_cast<GlesRenderTarget*>(clear_render_targets[1]);
   auto* depth_target = static_cast<GlesRenderTarget*>(clear_render_targets[0]);
+  const uint32_t ds = render_downscale_;
+  const uint32_t clear_x0 = ScaleDownFloor(clear_rectangle.x_pixels, ds);
+  const uint32_t clear_y0 = ScaleDownFloor(clear_rectangle.y_pixels, ds);
+  const uint32_t clear_x1 =
+      ScaleDownCeil(clear_rectangle.x_pixels + clear_rectangle.width_pixels, ds);
+  const uint32_t clear_y1 =
+      ScaleDownCeil(clear_rectangle.y_pixels + clear_rectangle.height_pixels, ds);
+  const uint32_t clear_pixel_width = std::max(1u, clear_x1 > clear_x0 ? clear_x1 - clear_x0 : 1u);
   if (clear_color && color_target) {
     const uint32_t clear_value = uint32_t(resolve_info.rb_color_clear);
+    const uint32_t sy0 = std::min(clear_y0, color_target->pixel_height);
+    const uint32_t sy1 = std::min(clear_y1, color_target->pixel_height);
     GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, color_target->framebuffer);
     GetFunctions().Enable(GL_SCISSOR_TEST);
-    GetFunctions().Scissor(GLint(clear_rectangle.x_pixels),
-                  GLint(color_target->height - (clear_rectangle.y_pixels +
-                                                clear_rectangle.height_pixels)),
-                  GLsizei(clear_rectangle.width_pixels), GLsizei(clear_rectangle.height_pixels));
+    GetFunctions().Scissor(GLint(std::min(clear_x0, color_target->pixel_width)),
+                  GLint(color_target->pixel_height - sy1),
+                  GLsizei(clear_pixel_width),
+                  GLsizei(std::max(1u, sy1 > sy0 ? sy1 - sy0 : 1u)));
     GetFunctions().ClearColor(float(clear_value & 0xFF) / 255.0f, float((clear_value >> 8) & 0xFF) / 255.0f,
                      float((clear_value >> 16) & 0xFF) / 255.0f,
                      float((clear_value >> 24) & 0xFF) / 255.0f);
@@ -942,12 +1063,14 @@ bool GlesRenderTargetCache::ResolveClear(const draw_util::ResolveInfo& resolve_i
     // guest normally clears depth with a draw. Do the color-equivalent clear for
     // the unorm24 representation anyway.
     const uint32_t depth_clear = resolve_info.rb_depth_clear;
+    const uint32_t sy0 = std::min(clear_y0, depth_target->pixel_height);
+    const uint32_t sy1 = std::min(clear_y1, depth_target->pixel_height);
     GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, depth_target->framebuffer);
     GetFunctions().Enable(GL_SCISSOR_TEST);
-    GetFunctions().Scissor(GLint(clear_rectangle.x_pixels),
-                  GLint(depth_target->height - (clear_rectangle.y_pixels +
-                                                clear_rectangle.height_pixels)),
-                  GLsizei(clear_rectangle.width_pixels), GLsizei(clear_rectangle.height_pixels));
+    GetFunctions().Scissor(GLint(std::min(clear_x0, depth_target->pixel_width)),
+                  GLint(depth_target->pixel_height - sy1),
+                  GLsizei(clear_pixel_width),
+                  GLsizei(std::max(1u, sy1 > sy0 ? sy1 - sy0 : 1u)));
     GetFunctions().ClearDepthf(float(depth_clear & 0xFFFFFF) / 16777215.0f);
     GetFunctions().ClearStencil(GLint((depth_clear >> 24) & 0xFF));
     GetFunctions().Clear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);

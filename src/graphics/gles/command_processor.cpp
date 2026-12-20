@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <thread>
 
 #include <rex/graphics/flags.h>
 #include <rex/graphics/gles/constants.h>
@@ -217,6 +218,46 @@ struct FrameDrawStats {
 };
 FrameDrawStats g_frame_draw_stats;
 
+void ComputeScaledViewportBox(const draw_util::ViewportInfo& info, uint32_t pixel_height,
+                              uint32_t downscale, GLint out[4]) {
+  if (info.xy_extent[0] && info.xy_extent[1]) {
+    const uint32_t x0 = info.xy_offset[0] / downscale;
+    const uint32_t x1 = (info.xy_offset[0] + info.xy_extent[0] + downscale - 1) / downscale;
+    const uint32_t y0 = info.xy_offset[1] / downscale;
+    const uint32_t y1 = (info.xy_offset[1] + info.xy_extent[1] + downscale - 1) / downscale;
+    out[0] = GLint(x0);
+    out[1] = GLint(pixel_height) - GLint(y1);
+    out[2] = GLsizei(x1 > x0 ? x1 - x0 : 1);
+    out[3] = GLsizei(y1 > y0 ? y1 - y0 : 1);
+  } else {
+    out[0] = -1;
+    out[1] = -1;
+    out[2] = 1;
+    out[3] = 1;
+  }
+}
+
+void ComputeScaledScissorBox(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                             uint32_t pixel_height, uint32_t downscale, GLint out[4]) {
+  if (!width || !height) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    return;
+  }
+  const uint32_t x0 = x / downscale;
+  const uint32_t x1 = (x + width + downscale - 1) / downscale;
+  const uint32_t y0 = y / downscale;
+  const uint32_t y1 = (y + height + downscale - 1) / downscale;
+  out[0] = GLint(x0);
+  out[1] = GLint(pixel_height) - GLint(y1);
+  out[2] = GLsizei(x1 > x0 ? x1 - x0 : 1);
+  out[3] = GLsizei(y1 > y0 ? y1 - y0 : 1);
+}
+
+bool EnvFlag(const char* name) {
+  const char* value = getenv(name);
+  return value && value[0] && !(value[0] == '0' && value[1] == '\0');
+}
+
 bool DebugKnobsEnabled() {
   static const bool enabled =
       getenv("GLES_DEBUG_QUAD") || getenv("GLES_DEBUG_TEXTURE") || getenv("GLES_DEBUG_TEXPS") ||
@@ -396,6 +437,26 @@ bool GlesCommandProcessor::SetupContext() {
   uniform_cache_enabled_ = getenv("GLES_DISABLE_UNIFORM_CACHE") == nullptr;
   batching_enabled_ = getenv("GLES_NO_DRAW_BATCHING") == nullptr && !DebugKnobsEnabled();
   draw_batch_ = DrawBatch{};
+  fps_cap_ = 0.0;
+  if (const char* fps_cap_env = getenv("GLES_FPS_CAP")) {
+    const double requested_cap = atof(fps_cap_env);
+    if (requested_cap > 0.0) {
+      fps_cap_ = std::min(requested_cap, 240.0);
+      REXGPU_INFO("GLES: presentation frame cap {:.1f} Hz", fps_cap_);
+    }
+  }
+  adaptive_quality_ = EnvFlag("GLES_ADAPTIVE_QUALITY");
+  adaptive_average_frame_seconds_ = 0.0;
+  adaptive_sample_count_ = 0;
+  adaptive_next_reduce_time_ = {};
+  if (adaptive_quality_) {
+    double budget_ms = 25.0;
+    if (const char* budget_env = getenv("GLES_ADAPTIVE_FRAME_MS")) {
+      budget_ms = std::max(1.0, atof(budget_env));
+    }
+    adaptive_frame_budget_seconds_ = budget_ms / 1000.0;
+    REXGPU_INFO("GLES: adaptive quality enabled (frame budget {:.1f} ms)", budget_ms);
+  }
 
   REXGPU_INFO("GLES: command processor context ready");
   return true;
@@ -681,19 +742,10 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
           regs, 1, 1, true, cand_rt_width ? cand_rt_width : 8192,
           cand_rt_height ? cand_rt_height : 8192, false, normalized_depth_control, false, false,
           pixel_shader ? pixel_shader->writes_depth() : false, cand_viewport_info);
-      cand_viewport[0] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
-                             ? GLint(cand_viewport_info.xy_offset[0])
-                             : -1;
-      cand_viewport[1] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
-                             ? GLint(cand_rt_height) - GLint(cand_viewport_info.xy_offset[1]) -
-                                   GLint(cand_viewport_info.xy_extent[1])
-                             : -1;
-      cand_viewport[2] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
-                             ? GLint(cand_viewport_info.xy_extent[0])
-                             : 1;
-      cand_viewport[3] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
-                             ? GLint(cand_viewport_info.xy_extent[1])
-                             : 1;
+      const uint32_t cand_pixel_height = render_target_cache_->draw_pixel_height();
+      const uint32_t cand_downscale = render_target_cache_->render_downscale();
+      ComputeScaledViewportBox(cand_viewport_info, cand_pixel_height, cand_downscale,
+                               cand_viewport);
       cand_depth_range[0] = cand_viewport_info.z_min;
       cand_depth_range[1] = cand_viewport_info.z_max;
       draw_util::Scissor cand_scissor_info;
@@ -702,12 +754,8 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       const uint32_t scissor_y = std::min(cand_scissor_info.offset[1], cand_rt_height);
       const uint32_t scissor_w = std::min(cand_scissor_info.extent[0], cand_rt_width - scissor_x);
       const uint32_t scissor_h = std::min(cand_scissor_info.extent[1], cand_rt_height - scissor_y);
-      cand_scissor[0] = (scissor_w && scissor_h) ? GLint(scissor_x) : 0;
-      cand_scissor[1] = (scissor_w && scissor_h)
-                            ? GLint(cand_rt_height - scissor_y - scissor_h)
-                            : 0;
-      cand_scissor[2] = (scissor_w && scissor_h) ? GLint(scissor_w) : 0;
-      cand_scissor[3] = (scissor_w && scissor_h) ? GLint(scissor_h) : 0;
+      ComputeScaledScissorBox(scissor_x, scissor_y, scissor_w, scissor_h, cand_pixel_height,
+                              cand_downscale, cand_scissor);
       if (std::memcmp(cand_viewport, draw_batch_.viewport, sizeof(cand_viewport)) != 0 ||
           std::memcmp(cand_depth_range, draw_batch_.depth_range, sizeof(cand_depth_range)) != 0 ||
           std::memcmp(cand_scissor, draw_batch_.scissor_box, sizeof(cand_scissor)) != 0) {
@@ -880,20 +928,11 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
                                  /*allow_reverse_z=*/false, normalized_depth_control,
                                  /*convert_z_to_float24=*/false, /*full_float24_in_0_to_1=*/false,
                                  pixel_shader ? pixel_shader->writes_depth() : false, viewport_info);
-  const GLint viewport_box[4] = {
-      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
-          ? GLint(viewport_info.xy_offset[0])
-          : -1,
-      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
-          ? GLint(render_target_height) - GLint(viewport_info.xy_offset[1]) -
-                GLint(viewport_info.xy_extent[1])
-          : -1,
-      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
-          ? GLint(viewport_info.xy_extent[0])
-          : 1,
-      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
-          ? GLint(viewport_info.xy_extent[1])
-          : 1};
+  const uint32_t render_target_pixel_height = render_target_cache_->draw_pixel_height();
+  const uint32_t render_downscale = render_target_cache_->render_downscale();
+  GLint viewport_box[4];
+  ComputeScaledViewportBox(viewport_info, render_target_pixel_height, render_downscale,
+                           viewport_box);
   if (!gl_state_.viewport_valid ||
       std::memcmp(gl_state_.viewport, viewport_box, sizeof(viewport_box)) != 0) {
     GetFunctions().Viewport(viewport_box[0], viewport_box[1], viewport_box[2], viewport_box[3]);
@@ -914,16 +953,9 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   const uint32_t scissor_y = std::min(scissor.offset[1], render_target_height);
   const uint32_t scissor_w = std::min(scissor.extent[0], render_target_width - scissor_x);
   const uint32_t scissor_h = std::min(scissor.extent[1], render_target_height - scissor_y);
-  const GLint scissor_box[4] = {
-      GLint(scissor_x),
-      GLint(render_target_height - scissor_y - scissor_h),
-      GLsizei(scissor_w),
-      GLsizei(scissor_h)};
-  const GLint effective_scissor[4] = {
-      (scissor_w && scissor_h) ? scissor_box[0] : 0,
-      (scissor_w && scissor_h) ? scissor_box[1] : 0,
-      (scissor_w && scissor_h) ? scissor_box[2] : 0,
-      (scissor_w && scissor_h) ? scissor_box[3] : 0};
+  GLint effective_scissor[4];
+  ComputeScaledScissorBox(scissor_x, scissor_y, scissor_w, scissor_h, render_target_pixel_height,
+                          render_downscale, effective_scissor);
   if (!gl_state_.scissor_enabled_valid || !gl_state_.scissor_enabled) {
     GetFunctions().Enable(GL_SCISSOR_TEST);
     gl_state_.scissor_enabled = true;
@@ -1103,8 +1135,8 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     GetFunctions().Disable(GL_BLEND);
     GetFunctions().Disable(GL_CULL_FACE);
     GetFunctions().ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    GetFunctions().Viewport(0, 0, GLsizei(render_target_cache_->draw_width()),
-                            GLsizei(render_target_cache_->draw_height()));
+    GetFunctions().Viewport(0, 0, GLsizei(render_target_cache_->draw_pixel_width()),
+                            GLsizei(render_target_cache_->draw_pixel_height()));
     GetFunctions().DrawArrays(GL_TRIANGLES, 0, 3);
     if (logged_debug_quads < 3) {
       ++logged_debug_quads;
@@ -1364,8 +1396,8 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       GetFunctions().Disable(GL_BLEND);
       GetFunctions().Disable(GL_CULL_FACE);
       GetFunctions().ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-      GetFunctions().Viewport(0, 0, GLsizei(render_target_cache_->draw_width()),
-                              GLsizei(render_target_cache_->draw_height()));
+      GetFunctions().Viewport(0, 0, GLsizei(render_target_cache_->draw_pixel_width()),
+                              GLsizei(render_target_cache_->draw_pixel_height()));
       GetFunctions().DrawArrays(GL_TRIANGLES, 0, 3);
     }
   }
@@ -2791,10 +2823,19 @@ void GlesCommandProcessor::PresentRenderTargetTexture(GLuint texture, uint32_t w
                                                       uint32_t height) {
   // The render target texture is Y-mirrored and may be taller than the guest
   // output; the active rows are at the top (guest row 0 at the last row).
-  const uint32_t target_height = render_target_cache_ ? render_target_cache_->draw_height() : 0;
-  if (!texture || !width || !height || !target_height) {
+  if (!render_target_cache_ || !texture || !width || !height) {
     return;
   }
+  const uint32_t downscale = render_target_cache_->render_downscale();
+  const uint32_t target_pixel_width = render_target_cache_->draw_pixel_width();
+  const uint32_t target_pixel_height = render_target_cache_->draw_pixel_height();
+  if (!target_pixel_width || !target_pixel_height) {
+    return;
+  }
+  const uint32_t source_width =
+      std::min(target_pixel_width, (width + downscale - 1) / downscale);
+  const uint32_t source_height =
+      std::min(target_pixel_height, (height + downscale - 1) / downscale);
   const GLuint drawable_width = GetWindowDrawableWidth();
   const GLuint drawable_height = GetWindowDrawableHeight();
   if (!drawable_width || !drawable_height) {
@@ -2806,8 +2847,8 @@ void GlesCommandProcessor::PresentRenderTargetTexture(GLuint texture, uint32_t w
     GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
     return;
   }
-  const GLint source_y0 = GLint(target_height) - GLint(height);
-  const GLint source_y1 = GLint(target_height);
+  const GLint source_y0 = GLint(target_pixel_height) - GLint(source_height);
+  const GLint source_y1 = GLint(target_pixel_height);
   GetFunctions().BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, present_framebuffer_);
   GetFunctions().Viewport(0, 0, GLsizei(drawable_width), GLsizei(drawable_height));
@@ -2841,7 +2882,7 @@ void GlesCommandProcessor::PresentRenderTargetTexture(GLuint texture, uint32_t w
   GetFunctions().Disable(GL_BLEND);
   GetFunctions().Disable(GL_CULL_FACE);
   GetFunctions().ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  GetFunctions().BlitFramebuffer(0, source_y0, GLint(width), source_y1, 0, GLint(drawable_height),
+  GetFunctions().BlitFramebuffer(0, source_y0, GLint(source_width), source_y1, 0, GLint(drawable_height),
                         GLint(drawable_width), 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
   GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -3088,6 +3129,57 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
       });
   // Presentation resets viewport/scissor/blend and may draw the overlay.
   gl_state_.Invalidate();
+
+  // Adaptive quality: if the smoothed frame time stays above the budget,
+  // lower the texture decode cap and drop cached textures so the next loads
+  // re-decode at the cheaper resolution.
+  if (adaptive_quality_ && texture_cache_) {
+    double budget = adaptive_frame_budget_seconds_;
+    if (fps_cap_ > 0.0) {
+      budget = std::max(budget, 1.05 / fps_cap_);
+    }
+    if (frame_seconds > 0.0 && frame_seconds < 1.0) {
+      adaptive_average_frame_seconds_ +=
+          (frame_seconds - adaptive_average_frame_seconds_) * 0.1;
+      ++adaptive_sample_count_;
+    }
+    if (adaptive_sample_count_ >= 30 &&
+        (adaptive_next_reduce_time_ == std::chrono::steady_clock::time_point{} ||
+         swap_now >= adaptive_next_reduce_time_) &&
+        adaptive_average_frame_seconds_ > budget) {
+      const uint32_t old_cap = texture_cache_->max_decoded_texture_size();
+      uint32_t new_cap = old_cap == 0 ? 640 : old_cap / 2;
+      new_cap = std::max<uint32_t>(new_cap, 128);
+      if (new_cap != old_cap) {
+        texture_cache_->SetMaxDecodedTextureSize(new_cap);
+        REXGPU_INFO(
+            "GLES adaptive quality: average frame {:.1f} ms > budget {:.1f} ms; texture cap "
+            "{} -> {} px",
+            adaptive_average_frame_seconds_ * 1000.0, budget * 1000.0, old_cap, new_cap);
+        adaptive_next_reduce_time_ = swap_now + std::chrono::seconds(4);
+      }
+      adaptive_sample_count_ = 0;
+      adaptive_average_frame_seconds_ = 0.0;
+    }
+  }
+
+  // Optional presentation pacing (GLES_FPS_CAP). The deadline is measured from
+  // the start of this frame's swap, so slow frames are not delayed further.
+  if (fps_cap_ > 0.0) {
+    const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(1.0 / fps_cap_));
+    // Finish a few milliseconds before the next expected vblank so the guest
+    // catches the intended frame tick instead of slipping to the following one.
+    const auto margin = std::min(
+        period / 4,
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::milliseconds(4)));
+    const auto deadline = swap_now + period - margin;
+    const auto now = std::chrono::steady_clock::now();
+    if (deadline > now) {
+      std::this_thread::sleep_until(deadline);
+    }
+  }
 }
 
 }  // namespace rex::graphics::gles

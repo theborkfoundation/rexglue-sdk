@@ -190,6 +190,14 @@ void GlesTextureCache::ClearCache() {
   // copies must be reloaded from guest memory.
 }
 
+void GlesTextureCache::SetMaxDecodedTextureSize(uint32_t max_size) {
+  if (max_size == max_decoded_texture_size_) {
+    return;
+  }
+  max_decoded_texture_size_ = max_size;
+  ClearCache();
+}
+
 GLuint GlesTextureCache::GetOrCreateSampler(SamplerParameters parameters) {
   auto it = samplers_.find(parameters);
   if (it != samplers_.end()) {
@@ -285,8 +293,8 @@ GLuint GlesTextureCache::RequestSwapTexture(uint32_t& width_out, uint32_t& heigh
     return 0;
   }
   texture->MarkAsUsed();
-  width_out = texture->key().GetWidth();
-  height_out = texture->key().GetHeight();
+  width_out = texture->base_width() ? texture->base_width() : texture->key().GetWidth();
+  height_out = texture->base_height() ? texture->base_height() : texture->key().GetHeight();
   format_out = texture->key().format;
   return texture->name();
 }
@@ -417,6 +425,7 @@ bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
 
   texture.SetUploadedLevelCount(1);
   texture.MarkLevelUploaded(0);
+  texture.SetBaseSize(source.width, source.height);
   texture.SetHostMemoryUsageFromCache(uint64_t(source.width) * source.height * 4);
   return true;
 }
@@ -941,6 +950,9 @@ bool GlesTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, b
       }
     }
     gles_texture.MarkLevelUploaded(level);
+    if (level == 0) {
+      gles_texture.SetBaseSize(width, height);
+    }
     g_texture_upload_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - upload_start).count();
     uploaded_levels = std::max(uploaded_levels, level + 1);

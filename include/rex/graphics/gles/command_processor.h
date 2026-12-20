@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -144,6 +145,17 @@ class GlesCommandProcessor final : public CommandProcessor {
   };
   DrawBatch draw_batch_;
   bool batching_enabled_ = false;
+
+  // Optional presentation pacing (GLES_FPS_CAP, 0 = uncapped).
+  double fps_cap_ = 0.0;
+  // Optional adaptive quality (GLES_ADAPTIVE_QUALITY=1): when the smoothed
+  // frame time exceeds GLES_ADAPTIVE_FRAME_MS (default 25 ms), reduce the
+  // texture decode cap and clear cached textures.
+  bool adaptive_quality_ = false;
+  double adaptive_frame_budget_seconds_ = 0.025;
+  double adaptive_average_frame_seconds_ = 0.0;
+  uint32_t adaptive_sample_count_ = 0;
+  std::chrono::steady_clock::time_point adaptive_next_reduce_time_{};
 
   // Per-frame GL state mirror used to skip redundant state-setting calls.
   struct GlStateCache {

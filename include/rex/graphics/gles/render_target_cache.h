@@ -50,8 +50,16 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   // Framebuffer with the last update's render targets attached, ready for
   // drawing (0 if nothing is bound).
   GLuint draw_framebuffer() const { return draw_framebuffer_; }
+  // Guest (logical) render target dimensions used for viewport/scissor math.
   uint32_t draw_width() const { return draw_width_; }
   uint32_t draw_height() const { return draw_height_; }
+  // Actual GL texture dimensions of the bound render targets (guest dimensions
+  // divided by render_downscale()).
+  uint32_t draw_pixel_width() const { return draw_pixel_width_; }
+  uint32_t draw_pixel_height() const { return draw_pixel_height_; }
+  // Internal render resolution downscale factor (1 = full resolution, 2 = half,
+  // 4 = quarter), configured by GLES_RENDER_DOWNSCALE.
+  uint32_t render_downscale() const { return render_downscale_; }
   // Color texture of the last update's color render target (for presentation),
   // or 0.
   GLuint last_update_color_texture() const { return last_update_color_texture_; }
@@ -81,17 +89,24 @@ class GlesRenderTargetCache final : public RenderTargetCache {
 
  private:
   struct GlesRenderTarget final : RenderTarget {
-    GlesRenderTarget(RenderTargetKey key, uint32_t width, uint32_t height, bool is_depth,
+    GlesRenderTarget(RenderTargetKey key, uint32_t width, uint32_t height,
+                     uint32_t pixel_width, uint32_t pixel_height, bool is_depth,
                      GLenum internal_format, GLenum attachment)
         : RenderTarget(key),
           width(width),
           height(height),
+          pixel_width(pixel_width),
+          pixel_height(pixel_height),
           is_depth(is_depth),
           internal_format(internal_format),
           attachment(attachment) {}
 
+    // Guest logical dimensions (EDRAM/guest pixels).
     uint32_t width;
     uint32_t height;
+    // Host GL texture dimensions, divided by render_downscale_.
+    uint32_t pixel_width;
+    uint32_t pixel_height;
     bool is_depth;
     GLenum internal_format;
     GLenum attachment;
@@ -127,6 +142,9 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   bool draw_framebuffer_valid_ = false;
   uint32_t draw_width_ = 0;
   uint32_t draw_height_ = 0;
+  uint32_t draw_pixel_width_ = 0;
+  uint32_t draw_pixel_height_ = 0;
+  uint32_t render_downscale_ = 1;
   GLuint last_update_color_texture_ = 0;
   uint32_t last_update_color_width_ = 0;
   uint32_t last_update_color_height_ = 0;
@@ -142,6 +160,7 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   GLuint gpu_resolve_vao_ = 0;
   GLuint gpu_resolve_texture_ = 0;
   GLuint gpu_resolve_framebuffer_ = 0;
+  GLuint gpu_resolve_sampler_ = 0;
   GLint gpu_resolve_u_src_ = -1;
   GLint gpu_resolve_u_src_size_ = -1;
   GLint gpu_resolve_u_swap_rb_ = -1;
