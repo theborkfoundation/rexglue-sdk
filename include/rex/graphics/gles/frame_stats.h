@@ -16,7 +16,8 @@ namespace rex::graphics::gles {
 
 // Wall-clock seconds spent loading/decoding guest textures into GL textures,
 // and the number of loads and bytes decoded. Reset by the command processor
-// when it reports the frame breakdown.
+// once per swap after it reports the frame breakdown (GLES_LOG_FPS and the
+// GLES_STATS_OVERLAY panel).
 extern double g_texture_load_seconds;
 extern double g_texture_decode_seconds;
 extern double g_texture_upload_seconds;

@@ -21,6 +21,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/gles/constants.h>
 #include <rex/graphics/gles/frame_stats.h>
+#include "stats_overlay.h"
 #include <rex/graphics/gles/pipeline_cache.h>
 #include <rex/graphics/gles/primitive_processor.h>
 #include <rex/graphics/gles/render_target_cache.h>
@@ -305,6 +306,7 @@ bool GlesCommandProcessor::SetupContext() {
 }
 
 void GlesCommandProcessor::ShutdownContext() {
+  ShutdownGlesStatsOverlay();
   primitive_processor_.reset();
   texture_cache_.reset();
   shared_memory_.reset();
@@ -2126,6 +2128,9 @@ void GlesCommandProcessor::PresentSwapTexture(GLuint texture, GLenum target, uin
   GetFunctions().BlitFramebuffer(0, 0, GLint(width), GLint(height), 0, GLint(drawable_height),
                         GLint(drawable_width), 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
+  DrawGlesStatsOverlay(drawable_width, drawable_height);
+  GetFunctions().BindVertexArray(vertex_array_);
 }
 
 void GlesCommandProcessor::PresentRenderTargetTexture(GLuint texture, uint32_t width,
@@ -2185,56 +2190,121 @@ void GlesCommandProcessor::PresentRenderTargetTexture(GLuint texture, uint32_t w
   GetFunctions().BlitFramebuffer(0, source_y0, GLint(width), source_y1, 0, GLint(drawable_height),
                         GLint(drawable_width), 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
+  DrawGlesStatsOverlay(drawable_width, drawable_height);
+  GetFunctions().BindVertexArray(vertex_array_);
 }
 
 void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                      uint32_t frontbuffer_height) {
   frame_draw_index_ = 0;
+  const auto swap_now = std::chrono::steady_clock::now();
+  static auto last_swap_time = swap_now;
+  static bool have_last_swap = false;
+  double frame_seconds = 0.0;
+  if (have_last_swap) {
+    frame_seconds = std::chrono::duration<double>(swap_now - last_swap_time).count();
+  }
+  last_swap_time = swap_now;
+  have_last_swap = true;
+
+  GlesFrameTimings timings;
+  timings.draw_seconds = g_draw_seconds_accumulated;
+  timings.uniform_seconds = g_uniform_seconds_accumulated;
+  timings.texture_seconds = g_texture_load_seconds;
+  timings.decode_seconds = g_texture_decode_seconds;
+  timings.upload_seconds = g_texture_upload_seconds;
+  timings.resolve_seconds = g_resolve_seconds_accumulated;
+  timings.readback_seconds = g_resolve_readback_seconds;
+  timings.draw_calls = g_draw_calls_accumulated;
+  timings.texture_loads = g_texture_load_count;
+  timings.texture_bytes = g_texture_load_bytes;
+  timings.resolve_readback_calls = g_resolve_readback_calls;
+  timings.resolve_readback_bytes = g_resolve_readback_bytes;
+
+  // Reset per-swap accumulators unconditionally so both the overlay and the
+  // 30-frame GLES_LOG_FPS window get clean per-frame samples.
+  g_draw_seconds_accumulated = 0.0;
+  g_uniform_seconds_accumulated = 0.0;
+  g_resolve_seconds_accumulated = 0.0;
+  g_resolve_readback_seconds = 0.0;
+  g_resolve_readback_calls = 0;
+  g_resolve_readback_bytes = 0;
+  g_draw_calls_accumulated = 0;
+  g_texture_load_seconds = 0.0;
+  g_texture_decode_seconds = 0.0;
+  g_texture_upload_seconds = 0.0;
+  g_texture_load_count = 0;
+  g_texture_load_bytes = 0;
+
+  OnGlesStatsOverlaySwap(timings, frame_seconds);
+
   if (getenv("GLES_LOG_FPS")) {
     static uint32_t swaps = 0;
     static uint32_t logged_swaps = 0;
-    static auto swap_start = std::chrono::steady_clock::now();
+    static double frame_seconds_sum = 0.0;
+    static double draw_seconds_sum = 0.0;
+    static double uniform_seconds_sum = 0.0;
+    static double texture_seconds_sum = 0.0;
+    static double decode_seconds_sum = 0.0;
+    static double upload_seconds_sum = 0.0;
+    static double resolve_seconds_sum = 0.0;
+    static double readback_seconds_sum = 0.0;
+    static uint64_t draw_calls_sum = 0;
+    static uint64_t loads_sum = 0;
+    static uint64_t load_bytes_sum = 0;
+    static uint64_t readback_calls_sum = 0;
+    static uint64_t readback_bytes_sum = 0;
     ++swaps;
+    frame_seconds_sum += frame_seconds;
+    draw_seconds_sum += timings.draw_seconds;
+    uniform_seconds_sum += timings.uniform_seconds;
+    texture_seconds_sum += timings.texture_seconds;
+    decode_seconds_sum += timings.decode_seconds;
+    upload_seconds_sum += timings.upload_seconds;
+    resolve_seconds_sum += timings.resolve_seconds;
+    readback_seconds_sum += timings.readback_seconds;
+    draw_calls_sum += timings.draw_calls;
+    loads_sum += timings.texture_loads;
+    load_bytes_sum += timings.texture_bytes;
+    readback_calls_sum += timings.resolve_readback_calls;
+    readback_bytes_sum += timings.resolve_readback_bytes;
     if (swaps - logged_swaps >= 30) {
-      const double seconds =
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - swap_start).count();
       const uint32_t frames = swaps - logged_swaps;
-      const double fps = seconds > 0.0 ? double(frames) / seconds : 0.0;
-      const double draw_ms = g_draw_seconds_accumulated * 1000.0 / double(frames);
-      const double draws_per_frame = double(g_draw_calls_accumulated) / double(frames);
-      const double frame_ms = seconds * 1000.0 / double(frames);
+      const double fps =
+          frame_seconds_sum > 0.0 ? double(frames) / frame_seconds_sum : 0.0;
+      const double draw_ms = draw_seconds_sum * 1000.0 / double(frames);
+      const double uniform_ms = uniform_seconds_sum * 1000.0 / double(frames);
+      const double texture_ms = texture_seconds_sum * 1000.0 / double(frames);
+      const double resolve_ms = resolve_seconds_sum * 1000.0 / double(frames);
+      const double draws_per_frame = double(draw_calls_sum) / double(frames);
+      const double frame_ms = frame_seconds_sum * 1000.0 / double(frames);
       REXGPU_INFO(
           "GLES swap {} ({:.1f} fps) frontbuffer={}x{} frame {:.1f} ms, draw {:.1f} ms "
           "({:.1f} calls; uniforms {:.1f}, textures {:.1f} [decode {:.1f}, upload {:.1f}], "
           "sto {:.1f}; {} loads, {} KB), resolve {:.1f} (readback {:.1f}, {} calls, {} KB), "
           "other {:.1f} ms",
           swaps, fps, frontbuffer_width, frontbuffer_height, frame_ms, draw_ms,
-          draws_per_frame, g_uniform_seconds_accumulated * 1000.0 / double(frames),
-          g_texture_load_seconds * 1000.0 / double(frames),
-          g_texture_decode_seconds * 1000.0 / double(frames),
-          g_texture_upload_seconds * 1000.0 / double(frames),
-          std::max(0.0, draw_ms - g_uniform_seconds_accumulated * 1000.0 / double(frames) -
-                            g_texture_load_seconds * 1000.0 / double(frames)),
-          g_texture_load_count, g_texture_load_bytes >> 10,
-          g_resolve_seconds_accumulated * 1000.0 / double(frames),
-          g_resolve_readback_seconds * 1000.0 / double(frames), g_resolve_readback_calls,
-          g_resolve_readback_bytes >> 10,
-          std::max(0.0, frame_ms - draw_ms -
-                            g_resolve_seconds_accumulated * 1000.0 / double(frames)));
-      g_draw_seconds_accumulated = 0.0;
-      g_uniform_seconds_accumulated = 0.0;
-      g_resolve_seconds_accumulated = 0.0;
-      g_resolve_readback_seconds = 0.0;
-      g_resolve_readback_calls = 0;
-      g_resolve_readback_bytes = 0;
-      g_draw_calls_accumulated = 0;
-      g_texture_load_seconds = 0.0;
-      g_texture_decode_seconds = 0.0;
-      g_texture_upload_seconds = 0.0;
-      g_texture_load_count = 0;
-      g_texture_load_bytes = 0;
+          draws_per_frame, uniform_ms, texture_ms,
+          decode_seconds_sum * 1000.0 / double(frames),
+          upload_seconds_sum * 1000.0 / double(frames),
+          std::max(0.0, draw_ms - uniform_ms - texture_ms), loads_sum, load_bytes_sum >> 10,
+          resolve_ms, readback_seconds_sum * 1000.0 / double(frames), readback_calls_sum,
+          readback_bytes_sum >> 10, std::max(0.0, frame_ms - draw_ms - resolve_ms));
+      frame_seconds_sum = 0.0;
+      draw_seconds_sum = 0.0;
+      uniform_seconds_sum = 0.0;
+      texture_seconds_sum = 0.0;
+      decode_seconds_sum = 0.0;
+      upload_seconds_sum = 0.0;
+      resolve_seconds_sum = 0.0;
+      readback_seconds_sum = 0.0;
+      draw_calls_sum = 0;
+      loads_sum = 0;
+      load_bytes_sum = 0;
+      readback_calls_sum = 0;
+      readback_bytes_sum = 0;
       logged_swaps = swaps;
-      swap_start = std::chrono::steady_clock::now();
     }
   }
   if (getenv("GLES_DEBUG_SWAP_READ") && render_target_cache_) {

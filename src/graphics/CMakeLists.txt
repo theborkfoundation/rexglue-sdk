@@ -45,6 +45,7 @@ set(REXGPU_XENOS_SPIRV_SOURCES
 set(REXGPU_XENOS_GLES_SOURCES
     gles/graphics_system.cpp
     gles/command_processor.cpp
+    gles/stats_overlay.cpp
     gles/shader.cpp
     gles/shared_memory.cpp
     gles/texture_cache.cpp
