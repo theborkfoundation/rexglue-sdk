@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include <rex/graphics/gles/gl.h>
+#include <rex/graphics/gles/settings.h>
 #include <rex/graphics/gles/shader.h>
 #include <rex/logging.h>
 
@@ -166,10 +167,8 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
   // Relax NaN propagation when generating GLSL: without this SPIRV-Cross wraps
   // almost every FMin/FMax/ordered comparison in isnan ternaries and mixes,
   // bloating the shader and adding branches. The game does not rely on NaN
-  // behaviour; GLES_RELAX_NAN=0 restores the conservative expansion.
-  const char* relax_nan_env = getenv("GLES_RELAX_NAN");
-  options.relax_nan_checks =
-      !(relax_nan_env && relax_nan_env[0] == '0' && relax_nan_env[1] == '\0');
+  // behaviour; [gles] relax_nan = false restores the conservative expansion.
+  options.relax_nan_checks = GetGlesSettings().relax_nan;
   compiler.set_common_options(options);
 
   compiler.build_combined_image_samplers();
@@ -245,20 +244,20 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
     }
   }
   const bool is_vertex = shader().type() == xenos::ShaderType::kVertex;
-  if (!is_vertex && getenv("GLES_MINIMAL_PS")) {
+  if (!is_vertex && GetGlesSettings().minimal_ps) {
     const size_t main_position = glsl_source_.find("void main()");
     if (main_position != std::string::npos) {
       glsl_source_.resize(main_position);
-      const char* minimal_interp = getenv("GLES_DEBUG_INTERP");
-      if (minimal_interp && minimal_interp[0] == 'a') {
+      const std::string& minimal_interp = GetGlesSettings().debug_interp;
+      if (!minimal_interp.empty() && minimal_interp[0] == 'a') {
         glsl_source_ +=
             "void main() { xe_out_fragment_data_0 = "
             "vec4(texture(xe_ps_sampler_0, vec3(0.5, 0.5, 0.0)).rgb, 1.0); }\n";
-      } else if (minimal_interp && minimal_interp[0] == 'S') {
+      } else if (!minimal_interp.empty() && minimal_interp[0] == 'S') {
         glsl_source_ +=
             "void main() { xe_out_fragment_data_0 = "
             "vec4(texelFetch(xe_ps_sampler_0, ivec3(0, 0, 0), 0).rgb, 1.0); }\n";
-      } else if (minimal_interp && minimal_interp[0] == '0') {
+      } else if (!minimal_interp.empty() && minimal_interp[0] == '0') {
         glsl_source_ +=
             "void main() { xe_out_fragment_data_0 = vec4(xe_interpolator_0.xyz, 1.0); }\n";
       } else {
@@ -267,7 +266,7 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
       }
     }
   }
-  if (!is_vertex && getenv("GLES_DEBUG_VFETCH_FS")) {
+  if (!is_vertex && !GetGlesSettings().debug_vfetch_fs.empty()) {
     // Sample the vertex memory texture from the fragment stage: separates "the
     // texture is empty" from "vertex-stage integer sampling is broken".
     const size_t main_position = glsl_source_.find("void main");
@@ -277,7 +276,7 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
     }
     const size_t closing = glsl_source_.rfind('}');
     if (closing != std::string::npos) {
-      const char* mode = getenv("GLES_DEBUG_VFETCH_FS");
+      const std::string& mode = GetGlesSettings().debug_vfetch_fs;
       std::string forced =
           "    xe_out_fragment_data_0 = vec4(0.0, 0.0, 1.0, 1.0);\n";
       if (mode[0] == 'r') {
@@ -294,7 +293,7 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
       glsl_source_.insert(closing, forced);
     }
   }
-  if (is_vertex && getenv("GLES_VS_VALUE")) {
+  if (is_vertex && !GetGlesSettings().vs_value.empty()) {
     // Always-compiling per-vertex value probe: forces a full-screen quad, but
     // reports values through a dedicated varying that the fragment probe reads.
     const size_t main_position = glsl_source_.find("void main");
@@ -304,7 +303,7 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
     const size_t closing = glsl_source_.rfind('}');
     if (closing != std::string::npos) {
       std::string value;
-      const char* mode = getenv("GLES_VS_VALUE");
+      const std::string& mode = GetGlesSettings().vs_value;
       if (mode[0] == 'i') {
         value = "vec4(float(gl_VertexID) / 8.0, 0.0, 0.0, 1.0)";
       } else if (mode[0] == 'p') {
@@ -340,7 +339,7 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
                               value + ";\n");
     }
   }
-  if (!is_vertex && getenv("GLES_FS_VALUE")) {
+  if (!is_vertex && GetGlesSettings().fs_value) {
     const size_t main_position = glsl_source_.find("void main");
     if (main_position != std::string::npos) {
       glsl_source_.insert(main_position, "in highp vec4 xe_debug_value;\n");
@@ -351,11 +350,11 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
                           "    xe_out_fragment_data_0 = xe_debug_value;\n");
     }
   }
-  if (is_vertex && getenv("GLES_FORCE_VS_INTERP")) {
+  if (is_vertex && !GetGlesSettings().force_vs_interp.empty()) {
     const size_t closing = glsl_source_.rfind('}');
     if (closing != std::string::npos) {
       std::string injection;
-      const char* mode = getenv("GLES_FORCE_VS_INTERP");
+      const std::string& mode = GetGlesSettings().force_vs_interp;
       if (mode[0] == 'd') {
         // Keep the guest-computed clip position observable while forcing a
         // full-screen quad so the fragments are actually visible.
@@ -470,7 +469,7 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
       glsl_source_.insert(closing, injection);
     }
   }
-  if (!is_vertex && getenv("GLES_NO_DISCARD")) {
+  if (!is_vertex && GetGlesSettings().no_discard) {
     // Keeps the guest fragment shader's output but neutralizes alpha-test
     // rejection, to tell "the alpha test rejects everything" from "the shader
     // computes nothing".
@@ -481,7 +480,7 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
       discard_position += 8;
     }
   }
-  if (!is_vertex && getenv("GLES_FORCE_PS_OUTPUT")) {
+  if (!is_vertex && GetGlesSettings().force_ps_output) {
     size_t discard_position = 0;
     while ((discard_position = glsl_source_.find("discard;", discard_position)) !=
            std::string::npos) {
@@ -491,50 +490,50 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
     const size_t main_position = glsl_source_.rfind("void main()");
     const size_t closing = glsl_source_.rfind('}');
     if (main_position != std::string::npos && closing != std::string::npos) {
-      const char* interp = getenv("GLES_DEBUG_INTERP");
+      const std::string& interp = GetGlesSettings().debug_interp;
       std::string forced_output = "    xe_out_fragment_data_0 = vec4(1.0, 0.0, 1.0, 1.0);\n";
-      if (interp && interp[0] == '0') {
+      if (!interp.empty() && interp[0] == '0') {
         forced_output = "    xe_out_fragment_data_0 = vec4(xe_interpolator_0.xy, 0.0, 1.0);\n";
-      } else if (interp && interp[0] == '1') {
+      } else if (!interp.empty() && interp[0] == '1') {
         forced_output = "    xe_out_fragment_data_0 = vec4(xe_interpolator_1.xyz, 1.0);\n";
-      } else if (interp && interp[0] == 's') {
+      } else if (!interp.empty() && interp[0] == 's') {
         forced_output =
             "    xe_out_fragment_data_0 = texture(xe_ps_sampler_0, vec3(0.5, 0.5, 0.0));\n";
-      } else if (interp && interp[0] == 't') {
+      } else if (!interp.empty() && interp[0] == 't') {
         forced_output =
             "    xe_out_fragment_data_0 = vec4(vec2(textureSize(xe_ps_sampler_0, 0).xy) / "
             "vec2(4096.0), 0.0, 1.0);\n";
-      } else if (interp && interp[0] == 'a') {
+      } else if (!interp.empty() && interp[0] == 'a') {
         forced_output =
             "    xe_out_fragment_data_0 = vec4(texture(xe_ps_sampler_0, vec3(0.5, 0.5, 0.0)).rgb, "
             "1.0);\n";
-      } else if (interp && interp[0] == '1') {
+      } else if (!interp.empty() && interp[0] == '1') {
         forced_output =
             "    xe_out_fragment_data_0 = vec4(texture(xe_ps_sampler_1, vec3(0.5, 0.5, 0.0)).rgb, "
             "1.0);\n";
-      } else if (interp && interp[0] == 'L') {
+      } else if (!interp.empty() && interp[0] == 'L') {
         forced_output =
             "    xe_out_fragment_data_0 = textureLod(xe_ps_sampler_0, vec3(0.5, 0.5, 0.0), 0.0);\n";
-      } else if (interp && interp[0] == 'S') {
+      } else if (!interp.empty() && interp[0] == 'S') {
         forced_output =
             "    xe_out_fragment_data_0 = texelFetch(xe_ps_sampler_0, ivec3(0, 0, 0), 0);\n";
-      } else if (interp && interp[0] == 'g') {
+      } else if (!interp.empty() && interp[0] == 'g') {
         forced_output = "    xe_out_fragment_data_0 = vec4(0.0, 1.0, 0.0, 1.0);\n";
-      } else if (interp && interp[0] == 'p') {
+      } else if (!interp.empty() && interp[0] == 'p') {
         forced_output =
             "    xe_out_fragment_data_0 = vec4(fract(gl_FragCoord.xy / vec2(64.0, 64.0)), 0.0, "
             "1.0);\n";
-      } else if (interp && interp[0] == 'W') {
+      } else if (!interp.empty() && interp[0] == 'W') {
         forced_output =
             "    xe_out_fragment_data_0 = vec4(1.0, 1.0, 1.0, 1.0) + "
             "texture(xe_ps_sampler_0, vec3(0.5, 0.5, 0.0));\n";
-      } else if (interp && interp[0] == 'v') {
+      } else if (!interp.empty() && interp[0] == 'v') {
         // Green plus an infinitesimal texture read: green proves the draw ran even
         // if the sampler resolves to the zero texture.
         forced_output =
             "    xe_out_fragment_data_0 = vec4(0.0, 1.0, 0.0, 1.0) + "
             "texture(xe_ps_sampler_0, vec3(0.5, 0.5, 0.0)) * 1e-20;\n";
-      } else if (interp && interp[0] == 'w') {
+      } else if (!interp.empty() && interp[0] == 'w') {
         forced_output =
             "    xe_out_fragment_data_0 = vec4(texture(xe_ps_sampler_0, vec3(0.5, 0.5, 0.0)).rgb, "
             "1.0) + vec4(0.0, 0.0, 0.0, 0.0);\n";
@@ -543,9 +542,10 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
     }
   }
 
-  if (const char* dump_root = getenv("GLES_DUMP_SHADERS")) {
+  if (!GetGlesSettings().dump_shaders.empty()) {
     char path[512];
-    snprintf(path, sizeof(path), "%s/glsl_%016llX_%016llX_%s.glsl", dump_root,
+    snprintf(path, sizeof(path), "%s/glsl_%016llX_%016llX_%s.glsl",
+             GetGlesSettings().dump_shaders.c_str(),
              static_cast<unsigned long long>(shader().ucode_data_hash()),
              static_cast<unsigned long long>(modification()), is_vertex ? "vs" : "fs");
     FILE* dump_file = fopen(path, "wb");

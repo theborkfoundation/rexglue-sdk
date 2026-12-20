@@ -1,6 +1,6 @@
 /**
  * @file        graphics/gles/stats_overlay.h
- * @brief       Opt-in GLES performance overlay (GLES_STATS_OVERLAY=1)
+ * @brief       Opt-in GLES performance overlay ([gles] stats_overlay = true)
  *
  * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
  *              All rights reserved.
@@ -36,7 +36,7 @@ void OnGlesStatsOverlaySwap(const GlesFrameTimings& timings, double frame_second
 
 // Draw the cached overlay panel into the default framebuffer. Must be called
 // on the GL thread with the EGL/GLES context current, after the guest output
-// has been blitted and before swapping. No-op unless GLES_STATS_OVERLAY is set.
+// has been blitted and before swapping. No-op unless [gles] stats_overlay is enabled.
 void DrawGlesStatsOverlay(uint32_t drawable_width, uint32_t drawable_height);
 
 // Release GL objects and state (called when the GL context is shut down).

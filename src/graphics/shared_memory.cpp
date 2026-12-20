@@ -19,6 +19,7 @@
 #include <rex/assert.h>
 #include <rex/bit.h>
 #include <rex/dbg.h>
+#include <rex/graphics/gles/settings.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -47,18 +48,15 @@ void SharedMemory::InitializeCommon() {
   // pages. 64 pages = the historical 256 KB block at 4 KB pages.
   const uint32_t max_block_pages = std::max<uint32_t>(64, (4u << 20) >> page_size_log2_);
   watch_unwatch_block_pages_ = std::min<uint32_t>(64, max_block_pages);
-  if (const char* block_kb_env = getenv("GLES_WRITE_WATCH_BLOCK_KB")) {
-    const long block_kb = atol(block_kb_env);
-    if (block_kb > 0) {
-      const uint64_t block_bytes = static_cast<uint64_t>(block_kb) << 10;
-      const uint64_t block_pages =
-          (block_bytes + ((uint64_t(1) << page_size_log2_) - 1)) >> page_size_log2_;
-      uint32_t rounded_pages = 64;
-      while (rounded_pages < block_pages && rounded_pages < max_block_pages) {
-        rounded_pages <<= 1;
-      }
-      watch_unwatch_block_pages_ = std::min(rounded_pages, max_block_pages);
+  if (const long block_kb = gles::GetGlesSettings().write_watch_block_kb; block_kb > 0) {
+    const uint64_t block_bytes = static_cast<uint64_t>(block_kb) << 10;
+    const uint64_t block_pages =
+        (block_bytes + ((uint64_t(1) << page_size_log2_) - 1)) >> page_size_log2_;
+    uint32_t rounded_pages = 64;
+    while (rounded_pages < block_pages && rounded_pages < max_block_pages) {
+      rounded_pages <<= 1;
     }
+    watch_unwatch_block_pages_ = std::min(rounded_pages, max_block_pages);
   }
   if (watch_unwatch_block_pages_ != 64) {
     REXGPU_INFO("shared memory: write-watch unwatch block is {} KB ({} pages)",
@@ -192,7 +190,7 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(uint32_t start, uint32_
   // page takes a SIGBUS and an mprotect round trip, which throttles the whole
   // process. With this set, textures are only invalidated by guest fetch
   // constant writes instead of by memory writes.
-  if (getenv("GLES_NO_WRITE_WATCH")) {
+  if (gles::GetGlesSettings().no_write_watch) {
     return nullptr;
   }
   if (length == 0 || start >= kBufferSize) {
@@ -580,10 +578,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
 
   auto global_lock = global_critical_region_.Acquire();
 
-  static const bool write_watch_diag = [] {
-    const char* v = getenv("GLES_LOG_WRITE_WATCH");
-    return v && v[0] && !(v[0] == '0' && v[1] == '\0');
-  }();
+  static const bool write_watch_diag = gles::GetGlesSettings().log_write_watch;
   const uint32_t diag_requested_pages = page_last - page_first + 1;
   if (!exact_range) {
     // Check if a wider aligned block can be invalidated - if there is no
@@ -593,7 +588,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     // with 4 KB callbacks, 58410824 (being a software-rendered game) runs at
     // 4 FPS on Intel Core i7-3770, with 64 KB, the CPU game code takes 3 ms to
     // run per frame, but with 256 KB, it's 0.7 ms. The block size is
-    // configurable up to 4 MB via GLES_WRITE_WATCH_BLOCK_KB.
+    // configurable up to 4 MB via [gles] write_watch_block_kb.
     const uint32_t unwatch_block_pages = watch_unwatch_block_pages_;
     const uint32_t aligned_first = page_first & ~(unwatch_block_pages - 1);
     if (page_first > aligned_first) {

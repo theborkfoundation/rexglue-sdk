@@ -25,6 +25,7 @@
 #endif
 
 #include <rex/graphics/gles/gl.h>
+#include <rex/graphics/gles/settings.h>
 #include <rex/logging.h>
 #include <rex/ui/window.h>
 
@@ -50,6 +51,8 @@ bool LoadFunctions(GetProcAddressFn get_proc_address) {
 
 namespace rex::ui::gles {
 
+using rex::graphics::gles::GetGlesSettings;
+
 namespace {
 
 using namespace ::rex::gles;
@@ -60,7 +63,7 @@ class GlesGuestOutputRefreshContext final : public Presenter::GuestOutputRefresh
       : GuestOutputRefreshContext(is_8bpc_out_ref) {}
 };
 
-// GLES_LINK_SELFTEST diagnostic: links a trivial program with the current
+// [gles] link_selftest diagnostic: links a trivial program with the current
 // context so a failure can be attributed to the context (or the thread it is
 // current on) rather than to a translated shader.
 void LogEglState(const char* label) {
@@ -86,7 +89,7 @@ void LogEglState(const char* label) {
 }
 
 void LinkSelfTest(const char* label) {
-  if (!std::getenv("GLES_LINK_SELFTEST")) {
+  if (!GetGlesSettings().link_selftest) {
     return;
   }
   static const char kVertexSource[] =
@@ -119,21 +122,19 @@ void LinkSelfTest(const char* label) {
   gl.DeleteShader(fs);
 }
 
-// Headless/remote testing: GLES_SCREENSHOT_DIR writes the presented frame as a
-// BMP every GLES_SCREENSHOT_INTERVAL frames (default 60), starting with the
-// first few. BMP is used because it is trivial to write and universally
-// viewable. Returns without doing anything when the variable is unset.
+// Headless/remote testing: [gles] screenshot_dir writes the presented frame as
+// a BMP every screenshot_interval frames (default 60), starting with the first
+// few. BMP is used because it is trivial to write and universally viewable.
+// Returns without doing anything when the directory is empty.
 void MaybeSaveScreenshot(uint32_t drawable_width, uint32_t drawable_height) {
-  static const char* const directory = std::getenv("GLES_SCREENSHOT_DIR");
-  if (!directory || !*directory) {
+  static const std::string directory = GetGlesSettings().screenshot_dir;
+  if (directory.empty()) {
     return;
   }
   static uint32_t frame = 0;
-  static uint32_t interval = [] {
-    const char* value = std::getenv("GLES_SCREENSHOT_INTERVAL");
-    int parsed = value ? std::atoi(value) : 0;
-    return parsed > 0 ? uint32_t(parsed) : 60u;
-  }();
+  const uint32_t interval = GetGlesSettings().screenshot_interval > 0
+                                ? uint32_t(GetGlesSettings().screenshot_interval)
+                                : 60u;
   const uint32_t current = frame++;
   if (current >= 6 && current % interval != 0) {
     return;
@@ -148,7 +149,7 @@ void MaybeSaveScreenshot(uint32_t drawable_width, uint32_t drawable_height) {
                 ::rex::gles::GL_UNSIGNED_BYTE, rgba.data());
 
   const std::string path =
-      std::string(directory) + "/frame_" + std::to_string(current) + ".bmp";
+      directory + "/frame_" + std::to_string(current) + ".bmp";
   FILE* file = std::fopen(path.c_str(), "wb");
   if (!file) {
     return;
@@ -282,7 +283,7 @@ GlesPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
   const char* renderer =
       reinterpret_cast<const char*>(::rex::gles::GetFunctions().GetString(::rex::gles::GL_RENDERER));
   REXLOG_INFO("GLES presenter: {} ({})", version ? version : "?", renderer ? renderer : "?");
-  if (std::getenv("GLES_LINK_SELFTEST")) {
+  if (GetGlesSettings().link_selftest) {
     LinkSelfTest("UI thread, after SDL context creation");
   }
 
@@ -305,7 +306,7 @@ bool GlesPresenter::MakeContextCurrentOnGlThread() {
                  SDL_GetError());
     return false;
   }
-  if (std::getenv("GLES_LINK_SELFTEST")) {
+  if (GetGlesSettings().link_selftest) {
     LinkSelfTest("GL thread, after handoff");
     REXLOG_INFO("GLES presenter: context is the one created by the UI thread: {}",
                 SDL_GL_GetCurrentContext() == gl_context_);
@@ -314,10 +315,7 @@ bool GlesPresenter::MakeContextCurrentOnGlThread() {
                        static_cast<SDL_GLContext>(gl_context_));
     LinkSelfTest("GL thread, after release+remake");
   }
-  int swap_interval = 1;
-  if (const char* swap_interval_env = std::getenv("GLES_SWAP_INTERVAL")) {
-    swap_interval = std::atoi(swap_interval_env);
-  }
+  const int swap_interval = GetGlesSettings().swap_interval;
   const bool swap_interval_ok = SDL_GL_SetSwapInterval(swap_interval);
   // SDL3's KMSDRM backend only stores the requested swap interval in its own
   // variable and never calls eglSwapInterval; on the Mali EGL implementation

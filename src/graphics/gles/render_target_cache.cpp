@@ -19,6 +19,7 @@
 #include <rex/graphics/gles/constants.h>
 #include <rex/graphics/gles/frame_stats.h>
 #include <rex/graphics/gles/render_target_cache.h>
+#include <rex/graphics/gles/settings.h>
 #include <rex/graphics/gles/shader.h>
 #include <rex/graphics/gles/shared_memory.h>
 #include <rex/graphics/gles/texture_cache.h>
@@ -102,8 +103,8 @@ bool GlesRenderTargetCache::Initialize() {
     REXGPU_ERROR("GLES render target cache: glGenFramebuffers failed");
     return false;
   }
-  if (const char* downscale_env = getenv("GLES_RENDER_DOWNSCALE")) {
-    const int requested = atoi(downscale_env);
+  {
+    const int requested = GetGlesSettings().render_downscale;
     if (requested >= 4) {
       render_downscale_ = 4;
     } else if (requested >= 2) {
@@ -215,7 +216,7 @@ RenderTargetCache::RenderTarget* GlesRenderTargetCache::CreateRenderTarget(Rende
     }
     return nullptr;
   }
-  if (getenv("GLES_LOG_RENDER_TARGETS")) {
+  if (GetGlesSettings().log_render_targets) {
     static uint64_t logged_targets = 0;
     const uint64_t target_bit = uint64_t(1) << (key.resource_format & 63);
     if (!(logged_targets & target_bit)) {
@@ -420,7 +421,7 @@ void GlesRenderTargetCache::BindDrawFramebuffer(RenderTarget* const* render_targ
     } else {
       GetFunctions().DrawBuffers(1, &GL_NONE);
     }
-    if (color_texture && getenv("GLES_GREEN_RT")) {
+    if (color_texture && GetGlesSettings().green_rt) {
       GetFunctions().Disable(GL_SCISSOR_TEST);
       GetFunctions().ClearColor(0.0f, 1.0f, 0.0f, 1.0f);
       GetFunctions().Clear(GL_COLOR_BUFFER_BIT);
@@ -804,7 +805,7 @@ bool GlesRenderTargetCache::ResolveCopy(const memory::Memory& memory,
   // into a linear RGBA texture (matching the CPU-decoded swap texture layout
   // and channel order), avoiding glReadPixels and the per-frame decode/upload.
   const bool gpu_resolve_eligible =
-      !getenv("GLES_NO_GPU_RESOLVE") && !resolve_info.IsCopyingDepth() &&
+      !GetGlesSettings().no_gpu_resolve && !resolve_info.IsCopyingDepth() &&
       resolve_info.copy_dest_info.copy_dest_format == xenos::ColorFormat::k_8_8_8_8 &&
       resolve_info.copy_dest_info.copy_dest_endian == xenos::Endian128::kNone &&
       draw_resolution_scale_x() == 1 && draw_resolution_scale_y() == 1 &&
@@ -813,7 +814,7 @@ bool GlesRenderTargetCache::ResolveCopy(const memory::Memory& memory,
       dump_row_length * kTileWidth == copy_width && dump_rows * kTileHeight == copy_height &&
       dump_width == copy_width && dump_height == copy_height &&
       resolve_rectangles_.size() == 1;
-  if (!gpu_resolve_eligible && getenv("GLES_LOG_RESOLVES")) {
+  if (!gpu_resolve_eligible && GetGlesSettings().log_resolves) {
     static uint32_t fallback_shape_logs = 0;
     if (fallback_shape_logs < 24) {
       ++fallback_shape_logs;

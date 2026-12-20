@@ -16,6 +16,7 @@
 #include <rex/assert.h>
 #include <rex/graphics/gles/constants.h>
 #include <rex/graphics/gles/frame_stats.h>
+#include <rex/graphics/gles/settings.h>
 #include <rex/graphics/gles/texture_cache.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
@@ -158,12 +159,11 @@ bool GlesTextureCache::Initialize() {
   GLint max_array_layers = 0;
   GetFunctions().GetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &max_array_layers);
   max_texture_depth_ = uint32_t(std::max({max_3d_size, max_array_layers, 1}));
-  if (const char* max_decoded = getenv("GLES_MAX_TEXTURE_SIZE")) {
-    max_decoded_texture_size_ = uint32_t(std::max(atoi(max_decoded), 0));
-    if (max_decoded_texture_size_) {
-      REXGPU_INFO("GLES texture cache: capping decoded RGBA8 textures to {} px",
-                  max_decoded_texture_size_);
-    }
+  max_decoded_texture_size_ =
+      uint32_t(std::max(GetGlesSettings().max_texture_size, 0));
+  if (max_decoded_texture_size_) {
+    REXGPU_INFO("GLES texture cache: capping decoded RGBA8 textures to {} px",
+                max_decoded_texture_size_);
   }
   REXGPU_INFO("GLES texture cache: max 2D {}x{}, max layers {}", max_texture_width_,
               max_texture_height_, max_texture_depth_);
@@ -560,8 +560,8 @@ std::unique_ptr<TextureCache::Texture> GlesTextureCache::CreateTexture(TextureKe
   // device has (Feeding Frenzy declares a 1280x720 stack of 127 layers = 468 MB
   // even though the guest image cannot contain that). Keep small stacks intact
   // and clamp only stacks that exceed the configured per-texture budget.
-  if (const char* limit_env = getenv("GLES_MAX_STACKED_TEXTURE_MB")) {
-    const uint32_t limit_mb = uint32_t(atoi(limit_env));
+  if (GetGlesSettings().max_stacked_texture_mb > 0) {
+    const uint32_t limit_mb = uint32_t(GetGlesSettings().max_stacked_texture_mb);
     // Cube maps have a fixed six faces; clamping them would break sampling.
     const bool clammable_dimension = key.dimension == xenos::DataDimension::k2DOrStacked ||
                                      key.dimension == xenos::DataDimension::k3D;
@@ -843,7 +843,7 @@ bool GlesTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, b
       ++g_texture_load_count;
     }
   } load_timer{load_start};
-  if (getenv("GLES_LOG_TEXTURES")) {
+  if (GetGlesSettings().log_textures) {
     static uint32_t logged_textures = 0;
     if (logged_textures < 200) {
       ++logged_textures;
@@ -911,10 +911,11 @@ bool GlesTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, b
     }
     g_texture_load_bytes += size_t(width) * height * depth * host_format.bytes_per_pixel;
     if (level == 0 && !is_cube && !is_3d) {
-      if (const char* dump_dir = getenv("GLES_DUMP_TEXTURES")) {
+      if (!GetGlesSettings().dump_textures.empty()) {
         char path[512];
-        snprintf(path, sizeof(path), "%s/tex_%08X_%ux%u_%s.ppm", dump_dir, key.base_page, width,
-                 height, FormatInfo::Get(key.format)->name);
+        snprintf(path, sizeof(path), "%s/tex_%08X_%ux%u_%s.ppm",
+                 GetGlesSettings().dump_textures.c_str(), key.base_page, width, height,
+                 FormatInfo::Get(key.format)->name);
         if (FILE* dump_file = fopen(path, "wb")) {
           fprintf(dump_file, "P6\n%u %u\n255\n", width, height);
           for (size_t pixel = 0; pixel < size_t(width) * height; ++pixel) {

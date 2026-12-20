@@ -19,6 +19,7 @@
 #include <rex/graphics/gles/gl.h>
 #include <rex/graphics/gles/pipeline_cache.h>
 #include <rex/graphics/gles/render_target_cache.h>
+#include <rex/graphics/gles/settings.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/graphics/util/draw.h>
@@ -33,14 +34,6 @@ namespace rex::graphics::gles {
 namespace spvc = SPIRV_CROSS_NAMESPACE;
 
 namespace {
-
-// Env knobs are documented as 0/1; treat any value other than empty and "0"
-// as enabled. Checking only for presence made GLES_FORCE_TEXTURE_MEMORY=0
-// still select the texture path.
-bool EnvEnabled(const char* name) {
-  const char* value = getenv(name);
-  return value && *value && strcmp(value, "0") != 0;
-}
 
 // The guest permits a vertex shader to export only a subset of the
 // interpolators its fragment shader reads (the values are undefined on the
@@ -152,9 +145,9 @@ bool GlesPipelineCache::Initialize() {
   // textures) by default. The ES 3.1+ storage-buffer mirror costs a per-draw
   // range request/upload into a huge SSBO, which dominates CPU time on
   // draw-call-heavy UI frames (500+ draws) and also exhausts the R36S's 1 GB
-  // RAM. Set GLES_FORCE_SSBO=1 to opt back into the storage-buffer path.
-  uses_texture_memory_ = max_storage_block_size <= 0 || !EnvEnabled("GLES_FORCE_SSBO");
-  if (EnvEnabled("GLES_FORCE_TEXTURE_MEMORY")) {
+  // RAM. Set [gles] force_ssbo = true to opt back into the storage-buffer path.
+  uses_texture_memory_ = max_storage_block_size <= 0 || !GetGlesSettings().force_ssbo;
+  if (GetGlesSettings().force_texture_memory) {
     uses_texture_memory_ = true;
   }
   GLint max_storage_buffer_bindings = 0;
@@ -178,8 +171,8 @@ bool GlesPipelineCache::Initialize() {
     // by default the vertex stage takes its memory from plain uniform arrays
     // instead. Mali (R36S) does support vertex texture fetches and has tight
     // uniform limits (512-uint arrays exhaust them and programs fail to link),
-    // so allow selecting the texture path there with GLES_VERTEX_TEXTURE_FETCH.
-    features_.vertex_memory_uniforms = !EnvEnabled("GLES_VERTEX_TEXTURE_FETCH");
+    // so allow selecting the texture path there with [gles] vertex_texture_fetch = true.
+    features_.vertex_memory_uniforms = !GetGlesSettings().vertex_texture_fetch;
     features_.derivative_control = false;
   } else {
     features_.spirv_version = spv::Spv_1_3;
@@ -252,16 +245,16 @@ bool GlesPipelineCache::Initialize() {
                  exception.what());
     return false;
   }
-  if (getenv("GLES_DEBUG_VS")) {
+  if (GetGlesSettings().debug_vs) {
     const std::string version_directive =
         uses_texture_memory_ ? "#version 300 es\n" : "#version 310 es\n";
     std::string debug_fs_source = version_directive;
-    if (getenv("GLES_DEBUG_INTERPS")) {
+    if (GetGlesSettings().debug_interps) {
       debug_fs_source +=
           "precision highp float;\nin highp vec4 xe_interpolator_0;\n"
           "in highp vec4 xe_interpolator_1;\nout vec4 o;\n"
           "void main() { o = vec4(xe_interpolator_0.xy, xe_interpolator_1.x, 1.0); }\n";
-    } else if (getenv("GLES_DEBUG_TEXPS")) {
+    } else if (GetGlesSettings().debug_texps) {
       debug_fs_source +=
           "precision highp float;\nprecision highp sampler2DArray;\n"
           "uniform sampler2DArray xe_debug_tex;\nout vec4 o;\n"
@@ -277,9 +270,10 @@ bool GlesPipelineCache::Initialize() {
     REXGPU_ERROR("GLES pipeline cache: failed to compile the depth-only fragment shader");
     return false;
   }
-  if (const char* dump_root = getenv("GLES_DUMP_SHADERS")) {
+  if (!GetGlesSettings().dump_shaders.empty()) {
     char path[512];
-    snprintf(path, sizeof(path), "%s/depth_only_fs.glsl", dump_root);
+    snprintf(path, sizeof(path), "%s/depth_only_fs.glsl",
+             GetGlesSettings().dump_shaders.c_str());
     if (FILE* dump_file = fopen(path, "wb")) {
       fwrite(depth_only_glsl.data(), 1, depth_only_glsl.size(), dump_file);
       fclose(dump_file);
@@ -291,7 +285,7 @@ bool GlesPipelineCache::Initialize() {
               shared_memory_storage_buffer_count_log2() >= 32
                   ? 0
                   : (1u << shared_memory_storage_buffer_count_log2()));
-  if (EnvEnabled("GLES_LINK_SELFTEST")) {
+  if (GetGlesSettings().link_selftest) {
     LinkSelfTest(0, "init, trivial pair");
     LinkSelfTest(depth_only_fragment_shader_, "init, depth-only FS");
   }
@@ -457,7 +451,7 @@ const GlesProgram* GlesPipelineCache::CreateProgram(GlesShader::GlesTranslation*
                  vertex_shader->shader_object(), fragment_shader, depth_only);
     return nullptr;
   }
-  if (EnvEnabled("GLES_LINK_SELFTEST")) {
+  if (GetGlesSettings().link_selftest) {
     LinkSelfTest(0, "draw, trivial pair");
     LinkSelfTest(fragment_shader, "draw, real FS");
   }

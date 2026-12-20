@@ -1,6 +1,6 @@
 /**
  * @file        graphics/gles/stats_overlay.cpp
- * @brief       Opt-in GLES performance overlay (GLES_STATS_OVERLAY=1)
+ * @brief       Opt-in GLES performance overlay ([gles] stats_overlay = true)
  *
  * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
  *              All rights reserved.
@@ -34,6 +34,7 @@
 #endif
 
 #include <rex/graphics/gles/gl.h>
+#include <rex/graphics/gles/settings.h>
 #include <rex/graphics/gles/shader.h>
 #include <rex/logging.h>
 
@@ -159,10 +160,9 @@ void main() {
 bool OverlayEnabled() {
   if (!g_enabled_checked) {
     g_enabled_checked = true;
-    const char* env = std::getenv("GLES_STATS_OVERLAY");
-    g_enabled = env && *env && std::strcmp(env, "0") != 0;
+    g_enabled = GetGlesSettings().stats_overlay;
     if (g_enabled) {
-      REXGPU_INFO("GLES: stats overlay enabled (GLES_STATS_OVERLAY={})", env);
+      REXGPU_INFO("GLES: stats overlay enabled ([gles] stats_overlay = true)");
     }
   }
   return g_enabled;
