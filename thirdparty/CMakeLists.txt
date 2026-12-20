@@ -300,8 +300,10 @@ set(SDL_DUMMYAUDIO OFF CACHE BOOL "" FORCE)
 set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
 
 # Linux video and audio backends. Both video drivers are always built so the
-# one in use stays a runtime choice.
-if(UNIX AND NOT APPLE)
+# one in use stays a runtime choice. Cross builds for embedded Linux (e.g. the
+# R36S KMSDRM build) have no X11/Wayland sysroot libraries and select their
+# backends through the preset instead.
+if(UNIX AND NOT APPLE AND NOT CMAKE_CROSSCOMPILING)
     set(SDL_X11               ON  CACHE BOOL "" FORCE)
     set(SDL_WAYLAND           ON  CACHE BOOL "" FORCE)
     set(SDL_ALSA              ON  CACHE BOOL "" FORCE)
