@@ -32,6 +32,10 @@ REXCVAR_DECLARE(std::string, gpu_backend);
 REXCVAR_DECLARE(bool, fullscreen);
 REXCVAR_DECLARE(int32_t, monitor);
 REXCVAR_DECLARE(std::string, video_driver);
+REXCVAR_DECLARE(std::string, config_path);
+REXCVAR_DECLARE(bool, sdl_kmsdrm_atomic);
+REXCVAR_DECLARE(std::string, sdl_egl_library);
+REXCVAR_DECLARE(std::string, sdl_opengl_library);
 
 // Display (guest video mode; defined in src/ui/window.cpp)
 REXCVAR_DECLARE(int32_t, video_mode_width);

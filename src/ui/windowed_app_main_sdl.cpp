@@ -11,14 +11,17 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
+#include <rex/ui/flags.h>
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context_sdl.h>
 
@@ -42,12 +45,33 @@ namespace {
 
 int RunWindowedApp(int argc, char** argv) {
   auto remaining = rex::cvar::Init(argc, argv);
-  rex::cvar::ApplyEnvironment();
+  // Runtime configuration is TOML + CLI only; do not apply REX_* env vars.
   rex::InitLoggingEarly();
 
   int result;
   {
     rex::ui::SDLWindowedAppContext app_context;
+    std::unique_ptr<rex::ui::WindowedApp> app =
+        rex::ui::GetWindowedAppCreator()(app_context);
+
+    // Match remaining positional args to the app's expected options.
+    const auto& option_names = app->GetPositionalOptions();
+    std::map<std::string, std::string> parsed;
+    size_t count = std::min(remaining.size(), option_names.size());
+    for (size_t i = 0; i < count; ++i) {
+      parsed[option_names[i]] = remaining[i];
+    }
+    app->SetParsedArguments(std::move(parsed));
+
+    // Load the TOML config before SDL video/audio initialization so [sdl] and
+    // [video] hints are applied before SDL selects its drivers/libraries.
+    std::filesystem::path config_path = REXCVAR_GET(config_path);
+    if (config_path.empty()) {
+      config_path = rex::filesystem::GetExecutableFolder() /
+                    (std::string(app->GetName()) + ".toml");
+    }
+    rex::cvar::LoadConfig(config_path);
+
     if (!app_context.Initialize()) {
       return EXIT_FAILURE;
     }
@@ -58,17 +82,6 @@ int RunWindowedApp(int argc, char** argv) {
       return EXIT_FAILURE;
     }
 #endif
-
-    std::unique_ptr<rex::ui::WindowedApp> app = rex::ui::GetWindowedAppCreator()(app_context);
-
-    // Match remaining positional args to the app's expected options.
-    const auto& option_names = app->GetPositionalOptions();
-    std::map<std::string, std::string> parsed;
-    size_t count = std::min(remaining.size(), option_names.size());
-    for (size_t i = 0; i < count; ++i) {
-      parsed[option_names[i]] = remaining[i];
-    }
-    app->SetParsedArguments(std::move(parsed));
 
     result = app->OnInitialize() ? app_context.RunMainMessageLoop() : EXIT_FAILURE;
 

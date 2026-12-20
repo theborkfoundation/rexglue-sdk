@@ -19,6 +19,7 @@ set(REXUI_CORE_SOURCES
     windowed_app.cpp
     windowed_app_context.cpp
     windowed_app_context_sdl.cpp
+    gles/settings.cpp
 )
 
 # Optional overlay dialogs

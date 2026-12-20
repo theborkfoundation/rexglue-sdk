@@ -244,10 +244,6 @@ std::optional<size_t> RegisterFlag(FlagEntry entry) {
     if (pending_it != pending.end() && pending_it->second.config) {
       ApplyFromSource(stored, *pending_it->second.config, Source::kConfig);
     }
-    auto env_value = rex::platform::env::get(FlagNameToEnvVar(stored.name));
-    if (env_value.has_value()) {
-      ApplyFromSource(stored, *env_value, Source::kEnvironment);
-    }
     if (pending_it != pending.end()) {
       if (pending_it->second.cmdline) {
         ApplyFromSource(stored, *pending_it->second.cmdline, Source::kCommandLine);

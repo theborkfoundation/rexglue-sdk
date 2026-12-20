@@ -142,8 +142,12 @@ bool ReXApp::SetupEnvironment() {
     metadata_dir = metadata_root_cvar;
   }
 
+  std::filesystem::path config_path = REXCVAR_GET(config_path);
+  if (config_path.empty()) {
+    config_path = exe_dir / (std::string(GetName()) + ".toml");
+  }
   PathConfig path_config{game_dir,  user_dir,     update_dir,
-                         cache_dir, metadata_dir, exe_dir / (std::string(GetName()) + ".toml")};
+                         cache_dir, metadata_dir, config_path};
   OnConfigurePaths(path_config);
   game_data_root_ = path_config.game_data_root;
   user_data_root_ = path_config.user_data_root;

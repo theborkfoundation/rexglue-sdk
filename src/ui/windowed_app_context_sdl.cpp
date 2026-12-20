@@ -17,11 +17,26 @@
 
 #include <SDL3/SDL.h>
 
+#include <rex/audio/flags.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/ui/flags.h>
 #include <rex/ui/window_sdl.h>
+
+REXCVAR_DEFINE_STRING(config_path, "", "Core",
+                      "Path to the TOML runtime configuration file "
+                      "(empty = <executable directory>/<app name>.toml)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(sdl_kmsdrm_atomic, true, "SDL",
+                    "Use the SDL3 KMSDRM atomic swap path on KMSDRM")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(sdl_egl_library, "", "SDL",
+                      "EGL library name or path for SDL (empty = SDL default)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(sdl_opengl_library, "", "SDL",
+                      "OpenGL/GLES library name or path for SDL (empty = SDL default)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::ui {
 
@@ -49,6 +64,16 @@ bool SDLWindowedAppContext::Initialize() {
 #endif
   if (!requested_driver.empty()) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, requested_driver.c_str());
+  }
+  if (!REXCVAR_GET(audio_driver).empty()) {
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, REXCVAR_GET(audio_driver).c_str());
+  }
+  SDL_SetHint(SDL_HINT_KMSDRM_ATOMIC, REXCVAR_GET(sdl_kmsdrm_atomic) ? "1" : "0");
+  if (!REXCVAR_GET(sdl_egl_library).empty()) {
+    SDL_SetHint(SDL_HINT_EGL_LIBRARY, REXCVAR_GET(sdl_egl_library).c_str());
+  }
+  if (!REXCVAR_GET(sdl_opengl_library).empty()) {
+    SDL_SetHint(SDL_HINT_OPENGL_LIBRARY, REXCVAR_GET(sdl_opengl_library).c_str());
   }
   if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
     REXLOG_ERROR("SDL_InitSubSystem(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
