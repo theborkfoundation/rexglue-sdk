@@ -76,6 +76,9 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   GLuint gpu_resolved_texture() const { return gpu_resolve_texture_; }
   GLuint gpu_resolved_framebuffer() const { return gpu_resolve_framebuffer_; }
   void ConsumeGpuResolvedImage() { gpu_resolved_valid_ = false; }
+  // Forget which framebuffer is currently bound after external GL code (the
+  // presenter, readback or debug paths) changes the GL_FRAMEBUFFER binding.
+  void InvalidateFramebufferBinding() { framebuffer_binding_valid_ = false; }
 
  protected:
   uint32_t GetMaxRenderTargetWidth() const override { return max_width_; }
@@ -140,6 +143,10 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   GLuint bound_color_texture_ = 0;
   GLuint bound_depth_texture_ = 0;
   bool draw_framebuffer_valid_ = false;
+  // Last GL_FRAMEBUFFER binding made/observed by BindDrawFramebuffer, so
+  // consecutive draws to the same render target skip glBindFramebuffer.
+  GLuint framebuffer_binding_ = 0;
+  bool framebuffer_binding_valid_ = false;
   uint32_t draw_width_ = 0;
   uint32_t draw_height_ = 0;
   uint32_t draw_pixel_width_ = 0;

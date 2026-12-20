@@ -273,6 +273,7 @@ RenderTargetCache::RenderTarget* GlesRenderTargetCache::CreateRenderTarget(Rende
   GetFunctions().FramebufferTexture2D(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, render_target->texture, 0);
   const GLenum status = GetFunctions().CheckFramebufferStatus(GL_FRAMEBUFFER);
   GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
+  framebuffer_binding_valid_ = false;
   if (status != GL_FRAMEBUFFER_COMPLETE) {
     REXGPU_ERROR("GLES render target cache: framebuffer incomplete (0x{:X}) for {}", uint32_t(status),
                  key.GetDebugName());
@@ -350,6 +351,7 @@ bool GlesRenderTargetCache::PerformTransfers() {
       GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
       GetFunctions().BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
       GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
+      framebuffer_binding_valid_ = false;
     }
   }
   return all_performed;
@@ -393,11 +395,19 @@ void GlesRenderTargetCache::BindDrawFramebuffer(RenderTarget* const* render_targ
   last_update_depth_texture_ = depth_texture;
 
   if (!draw_framebuffer_ || (!color_texture && !depth_texture)) {
-    GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!framebuffer_binding_valid_ || framebuffer_binding_ != 0) {
+      GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
+      framebuffer_binding_ = 0;
+      framebuffer_binding_valid_ = true;
+    }
     return;
   }
 
-  GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, draw_framebuffer_);
+  if (!framebuffer_binding_valid_ || framebuffer_binding_ != draw_framebuffer_) {
+    GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, draw_framebuffer_);
+    framebuffer_binding_ = draw_framebuffer_;
+    framebuffer_binding_valid_ = true;
+  }
   if (!draw_framebuffer_valid_ || bound_color_texture_ != color_texture ||
       bound_depth_texture_ != depth_texture) {
     GetFunctions().FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
@@ -452,6 +462,7 @@ void GlesRenderTargetCache::ReadRenderTargetPixels(GlesRenderTarget& render_targ
   // block and flip it while copying into the destination. One ReadPixels for the
   // whole block: a per-row readback is a synchronous round trip each, which
   // costs more than the entire rest of the frame on ANGLE/Metal.
+  framebuffer_binding_valid_ = false;
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, render_target.framebuffer);
   GetFunctions().PixelStorei(GL_PACK_ALIGNMENT, 1);
   const auto readback_start = std::chrono::steady_clock::now();
@@ -655,6 +666,7 @@ void main() {
                             gpu_resolve_texture_, 0);
     const GLenum status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    framebuffer_binding_valid_ = false;
     if (status != GL_FRAMEBUFFER_COMPLETE) {
       gl.DeleteFramebuffers(1, &gpu_resolve_framebuffer_);
       gpu_resolve_framebuffer_ = 0;
@@ -729,6 +741,7 @@ bool GlesRenderTargetCache::RenderGpuResolveCopy(GLuint source_texture, uint32_t
   gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
   gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
   gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+  framebuffer_binding_valid_ = false;
   return ok;
 }
 
@@ -982,6 +995,7 @@ bool GlesRenderTargetCache::ResolveClear(const draw_util::ResolveInfo& resolve_i
   }
 
   Transfer::Rectangle clear_rectangle;
+  framebuffer_binding_valid_ = false;
   RenderTarget* clear_render_targets[2] = {nullptr, nullptr};
   if (!PrepareHostRenderTargetsResolveClear(resolve_info, clear_rectangle,
                                             clear_render_targets[0], clear_transfers_[0],
@@ -1077,6 +1091,7 @@ bool GlesRenderTargetCache::ResolveClear(const draw_util::ResolveInfo& resolve_i
     GetFunctions().Disable(GL_SCISSOR_TEST);
     GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
   }
+  framebuffer_binding_valid_ = false;
   return true;
 }
 

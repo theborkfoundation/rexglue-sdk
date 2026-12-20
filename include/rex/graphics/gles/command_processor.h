@@ -198,6 +198,8 @@ class GlesCommandProcessor final : public CommandProcessor {
     bool polygon_offset_valid = false;
     GLfloat poly_offset_factor = 0.0f, poly_offset_units = 0.0f;
     bool poly_offset_values_valid = false;
+    GLuint element_array_buffer = 0;
+    bool element_array_buffer_valid = false;
     struct TextureUnitCache {
       bool valid = false;
       GLenum target = 0;

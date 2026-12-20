@@ -190,6 +190,15 @@ void BindTextureUnit(uint32_t unit, GLenum target, GLuint texture) {
 // GLES_LOG_FPS report: time spent submitting draws (including texture decoding
 // and vertex data uploads) versus the whole guest frame.
 double g_draw_seconds_accumulated = 0.0;
+double g_prof_prep_seconds = 0.0;
+double g_prof_compat_seconds = 0.0;
+double g_prof_rt_seconds = 0.0;
+double g_prof_bind_seconds = 0.0;
+double g_prof_tail_seconds = 0.0;
+double g_prof_flush_seconds = 0.0;
+double g_prof_flush_uniform_seconds = 0.0;
+double g_prof_flush_draw_seconds = 0.0;
+double g_prof_present_seconds = 0.0;
 double g_uniform_seconds_accumulated = 0.0;
 double g_resolve_seconds_accumulated = 0.0;
 uint64_t g_draw_calls_accumulated = 0;
@@ -258,21 +267,71 @@ bool EnvFlag(const char* name) {
   return value && value[0] && !(value[0] == '0' && value[1] == '\0');
 }
 
+// Environment knobs read once. The previous code called getenv() tens of
+// times per guest draw; on the R36S Cortex-A35 scanning the environment for
+// every draw was a measurable part of the per-draw state cost.
+struct HotEnv {
+  bool debug_interps = getenv("GLES_DEBUG_INTERPS") != nullptr;
+  bool force_ps_output = getenv("GLES_FORCE_PS_OUTPUT") != nullptr;
+  bool log_draws = getenv("GLES_LOG_DRAWS") != nullptr;
+  bool skip_2e37 = getenv("GLES_SKIP_2E37") != nullptr;
+  bool log_uniforms = getenv("GLES_LOG_UNIFORMS") != nullptr;
+  bool check_gl_errors = getenv("GLES_CHECK_GL_ERRORS") != nullptr;
+  bool debug_vs = getenv("GLES_DEBUG_VS") != nullptr;
+  bool debug_vs_ps = getenv("GLES_DEBUG_VS_PS") != nullptr;
+  const char* only_draw = getenv("GLES_ONLY_DRAW");
+  const char* only_program = getenv("GLES_ONLY_PROGRAM");
+  bool log_bindings = getenv("GLES_LOG_BINDINGS") != nullptr;
+  bool skip_stage_constants = getenv("GLES_SKIP_STAGE_CONSTANTS") != nullptr;
+  bool skip_ps_constants = getenv("GLES_SKIP_PS_CONSTANTS") != nullptr;
+  bool debug_texture = getenv("GLES_DEBUG_TEXTURE") != nullptr;
+  bool debug_texps = getenv("GLES_DEBUG_TEXPS") != nullptr;
+  bool debug_quad = getenv("GLES_DEBUG_QUAD") != nullptr;
+  bool debug_bbox = getenv("GLES_DEBUG_BBOX") != nullptr;
+  bool debug_read = getenv("GLES_DEBUG_READ") != nullptr;
+  bool debug_swap_read = getenv("GLES_DEBUG_SWAP_READ") != nullptr;
+  bool read_bottom = getenv("GLES_READ_BOTTOM") != nullptr;
+  bool sample_quad = getenv("GLES_SAMPLE_QUAD") != nullptr;
+  bool sample_guest = getenv("GLES_SAMPLE_GUEST") != nullptr;
+  bool sample_sampler = getenv("GLES_SAMPLE_SAMPLER") != nullptr;
+  bool sample_grad = getenv("GLES_SAMPLE_GRAD") != nullptr;
+  bool sample_vs_sampler = getenv("GLES_SAMPLE_VS_SAMPLER") != nullptr;
+  const char* sample_vs_int_sampler = getenv("GLES_SAMPLE_VS_INT_SAMPLER");
+  bool sample_no_fs_sampler = getenv("GLES_SAMPLE_NO_FS_SAMPLER") != nullptr;
+  bool sample_guest_fs = getenv("GLES_SAMPLE_GUEST_FS") != nullptr;
+  bool guest_all = getenv("GLES_GUEST_ALL") != nullptr;
+  bool white_all = getenv("GLES_WHITE_ALL") != nullptr;
+  bool force_tex_unit0 = getenv("GLES_FORCE_TEX_UNIT0") != nullptr;
+  bool clear_before_draw = getenv("GLES_CLEAR_BEFORE_DRAW") != nullptr;
+  bool double_draw = getenv("GLES_DOUBLE_DRAW") != nullptr;
+  bool force_indexed = getenv("GLES_FORCE_INDEXED") != nullptr;
+  bool force_state = getenv("GLES_FORCE_STATE") != nullptr;
+  bool zero_flags = getenv("GLES_ZERO_FLAGS") != nullptr;
+  bool only_white_unit0 = getenv("GLES_ONLY_WHITE_UNIT0") != nullptr;
+  bool log_draw_textures = getenv("GLES_LOG_DRAW_TEXTURES") != nullptr;
+  bool no_swizzle = getenv("GLES_NO_SWIZZLE") != nullptr;
+  bool no_sampler = getenv("GLES_NO_SAMPLER") != nullptr;
+  const char* vfetch_max_dwords = getenv("GLES_VFETCH_MAX_DWORDS");
+  const char* memory_unit_override = getenv("GLES_MEMORY_UNIT_OVERRIDE");
+  bool log_vfetch_verts = getenv("GLES_LOG_VFETCH_VERTS") != nullptr;
+  bool skip_resolve = getenv("GLES_SKIP_RESOLVE") != nullptr;
+  bool log_frame_draws = getenv("GLES_LOG_FRAME_DRAWS") != nullptr;
+  bool log_fps = getenv("GLES_LOG_FPS") != nullptr;
+  bool log_textures = getenv("GLES_LOG_TEXTURES") != nullptr;
+  bool profile_draws = getenv("GLES_PROFILE_DRAWS") != nullptr;
+  bool debug_knobs =
+      debug_quad || debug_texture || debug_texps || debug_bbox || debug_read ||
+      debug_swap_read || debug_vs || debug_vs_ps || debug_interps || force_ps_output ||
+      force_tex_unit0 || sample_quad || sample_guest || sample_sampler || sample_grad ||
+      sample_vs_sampler || (sample_vs_int_sampler != nullptr) || sample_guest_fs ||
+      guest_all || white_all || double_draw || log_bindings || only_white_unit0 ||
+      (only_draw != nullptr) || (only_program != nullptr) || force_indexed ||
+      clear_before_draw || log_uniforms || log_draws || skip_2e37;
+};
+const HotEnv kEnv;
+
 bool DebugKnobsEnabled() {
-  static const bool enabled =
-      getenv("GLES_DEBUG_QUAD") || getenv("GLES_DEBUG_TEXTURE") || getenv("GLES_DEBUG_TEXPS") ||
-      getenv("GLES_DEBUG_BBOX") || getenv("GLES_DEBUG_READ") || getenv("GLES_DEBUG_SWAP_READ") ||
-      getenv("GLES_DEBUG_VS") || getenv("GLES_DEBUG_VS_PS") || getenv("GLES_DEBUG_INTERPS") ||
-      getenv("GLES_FORCE_PS_OUTPUT") || getenv("GLES_FORCE_TEX_UNIT0") ||
-      getenv("GLES_SAMPLE_QUAD") || getenv("GLES_SAMPLE_GUEST") || getenv("GLES_SAMPLE_SAMPLER") ||
-      getenv("GLES_SAMPLE_GRAD") || getenv("GLES_SAMPLE_VS_SAMPLER") ||
-      getenv("GLES_SAMPLE_VS_INT_SAMPLER") || getenv("GLES_SAMPLE_GUEST_FS") ||
-      getenv("GLES_GUEST_ALL") || getenv("GLES_WHITE_ALL") || getenv("GLES_DOUBLE_DRAW") ||
-      getenv("GLES_LOG_BINDINGS") || getenv("GLES_ONLY_WHITE_UNIT0") || getenv("GLES_ONLY_DRAW") ||
-      getenv("GLES_ONLY_PROGRAM") || getenv("GLES_FORCE_INDEXED") ||
-      getenv("GLES_CLEAR_BEFORE_DRAW") || getenv("GLES_LOG_UNIFORMS") ||
-      getenv("GLES_LOG_DRAWS") || getenv("GLES_SKIP_2E37");
-  return enabled;
+  return kEnv.debug_knobs;
 }
 
 constexpr uint32_t kBatchStateRegisterIndices[] = {
@@ -293,7 +352,16 @@ constexpr uint32_t kBatchStateRegisterIndices[] = {
     XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE, XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET,
     XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_SCALE, XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_OFFSET,
     XE_GPU_REG_PA_SU_POINT_SIZE, XE_GPU_REG_PA_SU_POINT_MINMAX, XE_GPU_REG_PA_SU_LINE_CNTL,
-    XE_GPU_REG_PA_SC_AA_CONFIG,
+    XE_GPU_REG_PA_SC_AA_CONFIG, XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX,
+    XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL, XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL,
+    XE_GPU_REG_PA_CL_UCP_0_X, XE_GPU_REG_PA_CL_UCP_0_Y, XE_GPU_REG_PA_CL_UCP_0_Z,
+    XE_GPU_REG_PA_CL_UCP_0_W, XE_GPU_REG_PA_CL_UCP_1_X, XE_GPU_REG_PA_CL_UCP_1_Y,
+    XE_GPU_REG_PA_CL_UCP_1_Z, XE_GPU_REG_PA_CL_UCP_1_W, XE_GPU_REG_PA_CL_UCP_2_X,
+    XE_GPU_REG_PA_CL_UCP_2_Y, XE_GPU_REG_PA_CL_UCP_2_Z, XE_GPU_REG_PA_CL_UCP_2_W,
+    XE_GPU_REG_PA_CL_UCP_3_X, XE_GPU_REG_PA_CL_UCP_3_Y, XE_GPU_REG_PA_CL_UCP_3_Z,
+    XE_GPU_REG_PA_CL_UCP_3_W, XE_GPU_REG_PA_CL_UCP_4_X, XE_GPU_REG_PA_CL_UCP_4_Y,
+    XE_GPU_REG_PA_CL_UCP_4_Z, XE_GPU_REG_PA_CL_UCP_4_W, XE_GPU_REG_PA_CL_UCP_5_X,
+    XE_GPU_REG_PA_CL_UCP_5_Y, XE_GPU_REG_PA_CL_UCP_5_Z, XE_GPU_REG_PA_CL_UCP_5_W,
 };
 
 void CaptureBatchRegisters(const RegisterFile& regs, std::vector<uint32_t>& out) {
@@ -301,6 +369,18 @@ void CaptureBatchRegisters(const RegisterFile& regs, std::vector<uint32_t>& out)
   for (size_t i = 0; i < out.size(); ++i) {
     out[i] = regs[kBatchStateRegisterIndices[i]];
   }
+}
+
+bool BatchRegistersMatch(const RegisterFile& regs, const std::vector<uint32_t>& cached) {
+  if (cached.size() != rex::countof(kBatchStateRegisterIndices)) {
+    return false;
+  }
+  for (size_t i = 0; i < cached.size(); ++i) {
+    if (regs[kBatchStateRegisterIndices[i]] != cached[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void CaptureBatchFloatConstants(const RegisterFile& regs,
@@ -321,6 +401,29 @@ void CaptureBatchFloatConstants(const RegisterFile& regs,
   }
 }
 
+bool BatchFloatConstantsMatch(const RegisterFile& regs,
+                              const Shader::ConstantRegisterMap& map, uint32_t base_reg,
+                              const std::vector<uint32_t>& cached) {
+  size_t position = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    uint64_t bitmap = map.float_bitmap[i];
+    uint32_t index;
+    while (rex::bit_scan_forward(bitmap, &index)) {
+      bitmap &= ~(uint64_t(1) << index);
+      const uint32_t reg = base_reg + (i << 8) + (index << 2);
+      if (position + 4 > cached.size()) {
+        return false;
+      }
+      if (regs[reg] != cached[position] || regs[reg + 1] != cached[position + 1] ||
+          regs[reg + 2] != cached[position + 2] || regs[reg + 3] != cached[position + 3]) {
+        return false;
+      }
+      position += 4;
+    }
+  }
+  return position == cached.size();
+}
+
 void CaptureBatchFetchConstants(const RegisterFile& regs, const GlesShader& vertex_shader,
                                 uint32_t out[32 * 6]) {
   std::memcpy(out, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], sizeof(uint32_t) * 32 * 6);
@@ -334,6 +437,35 @@ void CaptureBatchFetchConstants(const RegisterFile& regs, const GlesShader& vert
       out[word + 1] &= 0x3u;
     }
   }
+}
+
+bool BatchFetchConstantsMatch(const RegisterFile& regs, const GlesShader& vertex_shader,
+                              const uint32_t cached[32 * 6]) {
+  // Batches use a single vertex binding, but handle any bindings defensively.
+  uint32_t binding_words[8][2];
+  uint32_t binding_count = 0;
+  for (const auto& binding : vertex_shader.vertex_bindings()) {
+    if (binding_count >= rex::countof(binding_words)) {
+      break;
+    }
+    const uint32_t word = binding.fetch_constant * 2;
+    binding_words[binding_count][0] = word < 32 * 6 ? word : UINT32_MAX;
+    binding_words[binding_count][1] = word + 1 < 32 * 6 ? word + 1 : UINT32_MAX;
+    ++binding_count;
+  }
+  for (uint32_t i = 0; i < 32 * 6; ++i) {
+    uint32_t value = regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + i];
+    for (uint32_t b = 0; b < binding_count; ++b) {
+      if (i == binding_words[b][0] || i == binding_words[b][1]) {
+        value &= 0x3u;
+        break;
+      }
+    }
+    if (value != cached[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -402,7 +534,7 @@ bool GlesCommandProcessor::SetupContext() {
     return false;
   }
 
-  if (getenv("GLES_DEBUG_QUAD")) {
+  if (kEnv.debug_quad) {
     GLuint debug_vs = 0, debug_fs = 0;
     const char* debug_vs_source =
         "#version 300 es\n"
@@ -504,12 +636,24 @@ void GlesCommandProcessor::FlushDrawBatch() {
   if (!draw_batch_.active) {
     return;
   }
+  const auto prof_start =
+      kEnv.profile_draws ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   UploadMemoryUniform(draw_batch_.program, draw_batch_.memory_uniform_location,
                       draw_batch_.vertex_data.data(), uint32_t(draw_batch_.vertex_data.size()));
+  const auto prof_after_uniform =
+      kEnv.profile_draws ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   PrimitiveProcessor::ProcessingResult batch_result = draw_batch_.processing_result;
   batch_result.host_primitive_type = xenos::PrimitiveType::kTriangleList;
   batch_result.host_draw_vertex_count = draw_batch_.vertex_count;
   DrawPrimitives(batch_result);
+  if (kEnv.profile_draws) {
+    const auto prof_end = std::chrono::steady_clock::now();
+    g_prof_flush_uniform_seconds +=
+        std::chrono::duration<double>(prof_after_uniform - prof_start).count();
+    g_prof_flush_draw_seconds +=
+        std::chrono::duration<double>(prof_end - prof_after_uniform).count();
+    g_prof_flush_seconds += std::chrono::duration<double>(prof_end - prof_start).count();
+  }
   draw_batch_.active = false;
   draw_batch_.quad_count = 0;
   draw_batch_.vertex_count = 0;
@@ -526,7 +670,17 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
                                      IndexBufferInfo* index_buffer_info,
                                      bool major_mode_explicit) {
   ScopedDrawTimer draw_timer;
-  const bool log_draws = getenv("GLES_LOG_DRAWS") != nullptr;
+  const bool profile_draws = kEnv.profile_draws;
+  std::chrono::steady_clock::time_point prof_segment_start =
+      profile_draws ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  auto prof_mark = [&](double& accumulator) {
+    if (profile_draws) {
+      const auto now = std::chrono::steady_clock::now();
+      accumulator += std::chrono::duration<double>(now - prof_segment_start).count();
+      prof_segment_start = now;
+    }
+  };
+  const bool log_draws = kEnv.log_draws;
   static uint32_t draws_logged = 0;
   const bool log_this_draw = log_draws && draws_logged < 60;
   auto draw_log = [&](const char* outcome, uint32_t extra) {
@@ -595,7 +749,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     draw_log("noraster", 0);
     return true;
   }
-  if (pixel_shader && getenv("GLES_SKIP_2E37") &&
+  if (pixel_shader && kEnv.skip_2e37 &&
       pixel_shader->ucode_data_hash() == 0x2E372EA28CC404B7ull) {
     return true;
   }
@@ -627,7 +781,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     draw_log("noverts", 0);
     return true;
   }
-  if (getenv("GLES_LOG_UNIFORMS") && render_target_cache_->draw_width()) {
+  if (kEnv.log_uniforms && render_target_cache_->draw_width()) {
     static uint32_t logged_uniforms = 0;
     if (logged_uniforms < 3) {
       ++logged_uniforms;
@@ -703,12 +857,16 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     FlushDrawBatch();
   }
   texture_cache_->RequestTextures(used_texture_mask);
+  prof_mark(g_prof_prep_seconds);
 
   if (draw_batch_.active) {
     // Check whether this draw can be appended to the pending batch. The
-    // candidate viewport/scissor/system constants are computed using the
-    // current render target dimensions; if the draw targets a different render
-    // target, the raw register snapshot below rejects the batch.
+    // batch's raw register snapshot, fetch/float/bool constants and shader
+    // variant fully describe the GL state (viewport, scissor and system
+    // constants derive from them), so a compatible draw only pays for cheap
+    // snapshots and comparisons - no allocations, no viewport or system
+    // constant recomputation, and no UpdateSystemConstantValues until a new
+    // batch starts.
     bool compatible = true;
     const uint32_t cand_rt_width = render_target_cache_->draw_width();
     const uint32_t cand_rt_height = render_target_cache_->draw_height();
@@ -722,13 +880,8 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
         used_texture_mask != draw_batch_.used_texture_mask) {
       compatible = false;
     }
-    draw_util::ViewportInfo cand_viewport_info;
-    GLint cand_viewport[4] = {};
-    GLfloat cand_depth_range[2] = {};
-    GLint cand_scissor[4] = {};
-    uint32_t cand_color_mask = 0;
     if (compatible) {
-      cand_color_mask =
+      const uint32_t cand_color_mask =
           pixel_shader
               ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
               : 0;
@@ -738,73 +891,30 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       }
     }
     if (compatible) {
-      draw_util::GetHostViewportInfo(
-          regs, 1, 1, true, cand_rt_width ? cand_rt_width : 8192,
-          cand_rt_height ? cand_rt_height : 8192, false, normalized_depth_control, false, false,
-          pixel_shader ? pixel_shader->writes_depth() : false, cand_viewport_info);
-      const uint32_t cand_pixel_height = render_target_cache_->draw_pixel_height();
-      const uint32_t cand_downscale = render_target_cache_->render_downscale();
-      ComputeScaledViewportBox(cand_viewport_info, cand_pixel_height, cand_downscale,
-                               cand_viewport);
-      cand_depth_range[0] = cand_viewport_info.z_min;
-      cand_depth_range[1] = cand_viewport_info.z_max;
-      draw_util::Scissor cand_scissor_info;
-      draw_util::GetScissor(regs, cand_scissor_info);
-      const uint32_t scissor_x = std::min(cand_scissor_info.offset[0], cand_rt_width);
-      const uint32_t scissor_y = std::min(cand_scissor_info.offset[1], cand_rt_height);
-      const uint32_t scissor_w = std::min(cand_scissor_info.extent[0], cand_rt_width - scissor_x);
-      const uint32_t scissor_h = std::min(cand_scissor_info.extent[1], cand_rt_height - scissor_y);
-      ComputeScaledScissorBox(scissor_x, scissor_y, scissor_w, scissor_h, cand_pixel_height,
-                              cand_downscale, cand_scissor);
-      if (std::memcmp(cand_viewport, draw_batch_.viewport, sizeof(cand_viewport)) != 0 ||
-          std::memcmp(cand_depth_range, draw_batch_.depth_range, sizeof(cand_depth_range)) != 0 ||
-          std::memcmp(cand_scissor, draw_batch_.scissor_box, sizeof(cand_scissor)) != 0) {
+      if (!BatchRegistersMatch(regs, draw_batch_.raw_registers) ||
+          std::memcmp(&regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+                      draw_batch_.bool_loop_constants,
+                      sizeof(draw_batch_.bool_loop_constants)) != 0 ||
+          !BatchFetchConstantsMatch(regs, *vertex_shader, draw_batch_.fetch_constants) ||
+          !BatchFloatConstantsMatch(regs, vertex_shader->constant_register_map(),
+                                    XE_GPU_REG_SHADER_CONSTANT_000_X,
+                                    draw_batch_.float_constants_bits[0]) ||
+          (pixel_shader &&
+           !BatchFloatConstantsMatch(regs, pixel_shader->constant_register_map(),
+                                     XE_GPU_REG_SHADER_CONSTANT_256_X,
+                                     draw_batch_.float_constants_bits[1]))) {
         compatible = false;
       }
     }
     if (compatible) {
-      UpdateSystemConstantValues(processing_result, cand_viewport_info, used_texture_mask,
-                                 normalized_depth_control, cand_color_mask);
-      if (std::memcmp(&system_constants_, &draw_batch_.system_constants,
-                      sizeof(system_constants_)) != 0) {
-        compatible = false;
-      }
-    }
-    if (compatible) {
-      std::vector<uint32_t> raw_registers;
-      CaptureBatchRegisters(regs, raw_registers);
-      if (raw_registers != draw_batch_.raw_registers) {
-        compatible = false;
-      }
-      uint32_t bool_loop[8 + 32];
-      std::memcpy(bool_loop, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], sizeof(bool_loop));
-      if (std::memcmp(bool_loop, draw_batch_.bool_loop_constants, sizeof(bool_loop)) != 0) {
-        compatible = false;
-      }
-      uint32_t fetch_constants[32 * 6];
-      CaptureBatchFetchConstants(regs, *vertex_shader, fetch_constants);
-      if (std::memcmp(fetch_constants, draw_batch_.fetch_constants, sizeof(fetch_constants)) != 0) {
-        compatible = false;
-      }
-      std::vector<uint32_t> float_bits[2];
-      CaptureBatchFloatConstants(regs, vertex_shader->constant_register_map(),
-                                 XE_GPU_REG_SHADER_CONSTANT_000_X, float_bits[0]);
-      if (float_bits[0] != draw_batch_.float_constants_bits[0]) {
-        compatible = false;
-      }
-      if (pixel_shader) {
-        CaptureBatchFloatConstants(regs, pixel_shader->constant_register_map(),
-                                   XE_GPU_REG_SHADER_CONSTANT_256_X, float_bits[1]);
-        if (float_bits[1] != draw_batch_.float_constants_bits[1]) {
-          compatible = false;
-        }
-      }
       if (processing_result.index_buffer_type !=
               PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
           processing_result.host_primitive_type != xenos::PrimitiveType::kTriangleStrip ||
           processing_result.host_draw_vertex_count != 4 ||
           processing_result.host_vertex_shader_type !=
-              draw_batch_.processing_result.host_vertex_shader_type) {
+              draw_batch_.processing_result.host_vertex_shader_type ||
+          processing_result.host_shader_index_endian !=
+              draw_batch_.processing_result.host_shader_index_endian) {
         compatible = false;
       }
     }
@@ -844,20 +954,28 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       ++draw_batch_.quad_count;
       draw_batch_.vertex_count += 6;
       ++frame_draw_index_;
-      ++g_frame_draw_stats.draws;
-      g_frame_draw_stats.vertices += processing_result.host_draw_vertex_count;
-      ++g_frame_draw_stats.programs[draw_batch_.program];
-      ++g_frame_draw_stats.primitives[uint32_t(processing_result.host_primitive_type)];
-      ++g_frame_draw_stats.vertex_counts[processing_result.host_draw_vertex_count];
+      if (kEnv.log_frame_draws) {
+        ++g_frame_draw_stats.draws;
+        g_frame_draw_stats.vertices += processing_result.host_draw_vertex_count;
+        ++g_frame_draw_stats.programs[draw_batch_.program];
+        ++g_frame_draw_stats.primitives[uint32_t(processing_result.host_primitive_type)];
+        ++g_frame_draw_stats.vertex_counts[processing_result.host_draw_vertex_count];
+      }
       draw_log("draw", processing_result.host_draw_vertex_count);
+      prof_mark(g_prof_compat_seconds);
       return true;
     }
-    if (!compatible) {
-      FlushDrawBatch();
-    }
+    // Time the failed compatibility check before flushing (FlushDrawBatch has
+    // its own profile bucket).
+    prof_mark(g_prof_compat_seconds);
+    FlushDrawBatch();
+    prof_segment_start = profile_draws ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+  } else {
+    prof_mark(g_prof_prep_seconds);
   }
 
-  const bool check_gl_errors = getenv("GLES_CHECK_GL_ERRORS") != nullptr;
+  const bool check_gl_errors = kEnv.check_gl_errors;
   auto check_gl = [&](const char* stage) {
     if (!check_gl_errors) {
       return;
@@ -879,10 +997,10 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   const GlesProgram* guest_program =
       pipeline_cache_->GetProgram(vertex_shader_translation, pixel_shader_translation);
   const GlesProgram* program = guest_program;
-  if (getenv("GLES_DEBUG_VS")) {
+  if (kEnv.debug_vs) {
     const GlesProgram* debug_program = pipeline_cache_->GetDebugColorProgram(
         vertex_shader_translation,
-        getenv("GLES_DEBUG_VS_PS") ? pixel_shader_translation : nullptr);
+        kEnv.debug_vs_ps ? pixel_shader_translation : nullptr);
     if (debug_program) {
       program = debug_program;
     }
@@ -891,7 +1009,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     REXGPU_ERROR("GLES IssueDraw: program creation failed");
     return false;
   }
-  if (const char* only_draw = getenv("GLES_ONLY_DRAW")) {
+  if (const char* only_draw = kEnv.only_draw) {
     // Probe knob: render only one draw of each frame, so a full-screen debug
     // quad can be attributed to a specific draw.
     const uint32_t wanted = uint32_t(atoi(only_draw));
@@ -903,7 +1021,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   } else {
     ++frame_draw_index_;
   }
-  if (const char* only_program = getenv("GLES_ONLY_PROGRAM")) {
+  if (const char* only_program = kEnv.only_program) {
     // Probe knob: render only one GL program, so a full-screen debug quad can
     // be attributed to a specific draw.
     if (program->program != GLuint(atoi(only_program))) {
@@ -974,7 +1092,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
                    : 0;
   ApplyRenderState(normalized_depth_control, normalized_color_mask, primitive_polygonal);
   check_gl("render_state");
-  if (getenv("GLES_LOG_BINDINGS")) {
+  if (kEnv.log_bindings) {
     static std::set<GLuint> logged_draw_state;
     if (logged_draw_state.insert(program->program).second) {
       fprintf(stderr,
@@ -1000,16 +1118,20 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   }
   UpdateSystemConstantValues(processing_result, viewport_info, used_texture_mask,
                              normalized_depth_control, normalized_color_mask);
-  ++g_frame_draw_stats.draws;
-  if (processing_result.index_buffer_type != PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
-    ++g_frame_draw_stats.indexed;
+  if (kEnv.log_frame_draws) {
+    ++g_frame_draw_stats.draws;
+    if (processing_result.index_buffer_type !=
+        PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
+      ++g_frame_draw_stats.indexed;
+    }
+    g_frame_draw_stats.vertices += processing_result.host_draw_vertex_count;
+    ++g_frame_draw_stats.programs[program->program];
+    ++g_frame_draw_stats.primitives[uint32_t(processing_result.host_primitive_type)];
+    ++g_frame_draw_stats.vertex_counts[processing_result.host_draw_vertex_count];
   }
-  g_frame_draw_stats.vertices += processing_result.host_draw_vertex_count;
-  ++g_frame_draw_stats.programs[program->program];
-  ++g_frame_draw_stats.primitives[uint32_t(processing_result.host_primitive_type)];
-  ++g_frame_draw_stats.vertex_counts[processing_result.host_draw_vertex_count];
   draw_log("draw", processing_result.host_draw_vertex_count);
-  if (!getenv("GLES_SKIP_STAGE_CONSTANTS")) {
+  prof_mark(g_prof_rt_seconds);
+  if (!kEnv.skip_stage_constants) {
     SetStageConstants(*program, *vertex_shader, pixel_shader);
   }
   check_gl("stage_constants");
@@ -1017,6 +1139,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     return false;
   }
   check_gl("textures");
+  prof_mark(g_prof_bind_seconds);
   if (batching_enabled_ && !draw_batch_.active && pixel_shader &&
       processing_result.index_buffer_type == PrimitiveProcessor::ProcessedIndexBufferType::kNone &&
       processing_result.host_primitive_type == xenos::PrimitiveType::kTriangleStrip &&
@@ -1054,7 +1177,6 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       eligible = false;
     }
     if (eligible) {
-      draw_batch_ = DrawBatch{};
       DrawBatch& batch = draw_batch_;
       batch.active = true;
       batch.program = program->program;
@@ -1103,6 +1225,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       copy_vertex(5, 3);
       batch.quad_count = 1;
       batch.vertex_count = 6;
+      prof_mark(g_prof_tail_seconds);
       return true;
     }
   }
@@ -1116,7 +1239,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   }
   check_gl("vertex_memory_textures");
 
-  if ((getenv("GLES_DEBUG_TEXTURE") || getenv("GLES_DEBUG_TEXPS")) && !debug_white_texture_) {
+  if ((kEnv.debug_texture || kEnv.debug_texps) && !debug_white_texture_) {
     const uint8_t white[4] = {255, 255, 255, 255};
     GetFunctions().GenTextures(1, &debug_white_texture_);
     GetFunctions().BindTexture(GL_TEXTURE_2D_ARRAY, debug_white_texture_);
@@ -1126,7 +1249,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     GetFunctions().TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     GetFunctions().TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
   }
-  if (debug_program_ && getenv("GLES_DEBUG_QUAD")) {
+  if (debug_program_ && kEnv.debug_quad) {
     static uint32_t logged_debug_quads = 0;
     GetFunctions().UseProgram(debug_program_);
     GetFunctions().Disable(GL_SCISSOR_TEST);
@@ -1143,7 +1266,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       }
   }
   auto readback = [&](const char* label) {
-    if (getenv("GLES_DEBUG_BBOX") && render_target_cache_->draw_width() &&
+    if (kEnv.debug_bbox && render_target_cache_->draw_width() &&
         render_target_cache_->draw_height()) {
       static uint32_t bbox_logged = 0;
       if (bbox_logged < 20) {
@@ -1190,7 +1313,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
         fflush(stderr);
       }
     }
-    if (!getenv("GLES_DEBUG_READ") || !render_target_cache_->draw_width()) {
+    if (!kEnv.debug_read || !render_target_cache_->draw_width()) {
       return;
     }
     static uint32_t logged_readbacks = 0;
@@ -1204,7 +1327,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     GetFunctions().Finish();
     GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, render_target_cache_->draw_framebuffer());
     GetFunctions().PixelStorei(GL_PACK_ALIGNMENT, 1);
-    const GLint read_y = getenv("GLES_READ_BOTTOM") ? 0 : GLint(rt_h - 720);
+    const GLint read_y = kEnv.read_bottom ? 0 : GLint(rt_h - 720);
     GetFunctions().ReadPixels(0, read_y, GLsizei(rt_w), 720, GL_RGBA,
                               GL_UNSIGNED_BYTE, pixels.data());
     {
@@ -1239,8 +1362,8 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
                 sample_pixel(0, 0), sample_pixel(rt_w / 2, 360),
                 sample_pixel(rt_w / 2, 719), sample_pixel(rt_w - 1, 719));
   };
-  if (getenv("GLES_SAMPLE_QUAD")) {
-    if (!debug_sample_program_ && getenv("GLES_SAMPLE_GUEST_FS") && pixel_shader_translation) {
+  if (kEnv.sample_quad) {
+    if (!debug_sample_program_ && kEnv.sample_guest_fs && pixel_shader_translation) {
       GLuint vs = 0;
       const char* vs_source =
           "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),"
@@ -1261,7 +1384,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     if (!debug_sample_program_) {
       GLuint vs = 0, fs = 0;
       std::string vs_source;
-      if (const char* vs_mode = getenv("GLES_SAMPLE_VS_INT_SAMPLER")) {
+      if (const char* vs_mode = kEnv.sample_vs_int_sampler) {
         // '2' samples with an explicit LOD instead of texelFetch, to tell
         // whether only fetch-style vertex reads are broken on the driver.
         const char* fetch = vs_mode[0] == '2'
@@ -1275,7 +1398,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
             std::string(fetch) +
             ".x)&1u);\n"
             "gl_Position=vec4(p*2.0-1.0,0.0,1.0);}\n";
-      } else if (getenv("GLES_SAMPLE_VS_SAMPLER")) {
+      } else if (kEnv.sample_vs_sampler) {
         vs_source =
             "#version 300 es\nprecision highp float;precision highp sampler2DArray;\n"
             "uniform highp sampler2DArray v;\n"
@@ -1289,13 +1412,13 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       }
       const char* vs_source_c = vs_source.c_str();
       const char* fs_source =
-          getenv("GLES_SAMPLE_NO_FS_SAMPLER")
-              ? (getenv("GLES_SAMPLE_VS_INT_SAMPLER")
+          kEnv.sample_no_fs_sampler
+              ? ((kEnv.sample_vs_int_sampler != nullptr)
                      ? "#version 300 es\nprecision highp float;in highp float vt;out vec4 o;\n"
                        "void main(){o=vec4(vt,1.0-vt,0.0,1.0);}\n"
                      : "#version 300 es\nprecision mediump float;out vec4 o;\n"
                        "void main(){o=vec4(1.0,0.0,1.0,1.0);}\n")
-              : getenv("GLES_SAMPLE_GRAD")
+              : kEnv.sample_grad
               ? "#version 300 es\nprecision highp float;precision highp sampler2DArray;\n"
                 "uniform sampler2DArray t;out vec4 o;void main(){"
                 "o=textureGrad(t,vec3(0.5,0.5,0.0),vec2(0.0),vec2(0.0));}\n"
@@ -1323,7 +1446,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     }
     if (debug_sample_program_) {
       GetFunctions().UseProgram(debug_sample_program_);
-      if (getenv("GLES_SAMPLE_GUEST")) {
+      if (kEnv.sample_guest) {
         BindTextureUnit(
             0, GL_TEXTURE_2D_ARRAY,
             texture_cache_->GetActiveBindingTexture(0, xenos::FetchOpDimension::k2D, false));
@@ -1332,7 +1455,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       } else {
         BindTextureUnit(0, GL_TEXTURE_2D_ARRAY, debug_white_texture_);
       }
-      if (getenv("GLES_SAMPLE_SAMPLER")) {
+      if (kEnv.sample_sampler) {
         GlesShader::SamplerBinding binding;
         binding.fetch_constant = 0;
         GetFunctions().BindSampler(
@@ -1342,7 +1465,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       }
       GetFunctions().Uniform1i(
           GetFunctions().GetUniformLocation(debug_sample_program_, "t"), 0);
-      if (getenv("GLES_SAMPLE_GUEST_FS")) {
+      if (kEnv.sample_guest_fs) {
         for (uint32_t unit = 0; unit < 8; ++unit) {
           std::string name = "xe_ps_sampler_" + std::to_string(unit);
           GLint location =
@@ -1352,7 +1475,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
           }
         }
       }
-      if (getenv("GLES_SAMPLE_VS_INT_SAMPLER")) {
+      if (kEnv.sample_vs_int_sampler) {
         // A texture whose first texel has bit 0 set, so the vertex shader can
         // report whether its own texture fetch actually returned data. Kept
         // above the guest sampler range (0..3) and the memory range (4..7).
@@ -1379,7 +1502,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
                 debug_sample_program_, v_location, v_value, bound_2d, bound_array,
                 dummy_memory_texture_.texture, -0.5f);
         fflush(stderr);
-      } else if (getenv("GLES_SAMPLE_VS_SAMPLER")) {
+      } else if (kEnv.sample_vs_sampler) {
         // Bind the guest texture at a unit above the guest sampler range to
         // test whether fragment sampling survives a program that also samples
         // in the vertex stage.
@@ -1401,7 +1524,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       GetFunctions().DrawArrays(GL_TRIANGLES, 0, 3);
     }
   }
-  if (getenv("GLES_GUEST_ALL")) {
+  if (kEnv.guest_all) {
     const GLuint guest_texture =
         texture_cache_->GetActiveBindingTexture(0, xenos::FetchOpDimension::k2D, false);
     for (uint32_t unit = 0; unit < kGuestTextureUnitCount; ++unit) {
@@ -1409,7 +1532,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       GetFunctions().BindSampler(unit, 0);
     }
   }
-  if (getenv("GLES_WHITE_ALL")) {
+  if (kEnv.white_all) {
     if (!debug_white_texture_) {
       const uint8_t white[4] = {255, 255, 255, 255};
       GetFunctions().GenTextures(1, &debug_white_texture_);
@@ -1425,7 +1548,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       GetFunctions().BindSampler(unit, 0);
     }
   }
-  if (getenv("GLES_FORCE_TEX_UNIT0") && pixel_shader) {
+  if (kEnv.force_tex_unit0 && pixel_shader) {
     for (uint32_t unit = 0; unit < 8; ++unit) {
       std::string name = "xe_ps_sampler_" + std::to_string(unit);
       GLint location = GetFunctions().GetUniformLocation(program->program, name.c_str());
@@ -1468,7 +1591,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     }
   }
   shared_memory_->Bind();
-  if (getenv("GLES_LOG_BINDINGS")) {
+  if (kEnv.log_bindings) {
     static std::set<GLuint> logged_draw_bindings;
     if (logged_draw_bindings.insert(program->program).second) {
       GLint active_unit = 0;
@@ -1625,18 +1748,18 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       fflush(stderr);
     }
   }
-  if (getenv("GLES_CLEAR_BEFORE_DRAW")) {
+  if (kEnv.clear_before_draw) {
     GetFunctions().Disable(GL_SCISSOR_TEST);
     GetFunctions().ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     GetFunctions().Clear(GL_COLOR_BUFFER_BIT);
   }
-  if (getenv("GLES_DOUBLE_DRAW") && getenv("GLES_DEBUG_VS_PS")) {
+  if (kEnv.double_draw && kEnv.debug_vs_ps) {
     GetFunctions().Disable(GL_SCISSOR_TEST);
     GetFunctions().ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     GetFunctions().Clear(GL_COLOR_BUFFER_BIT);
   }
   bool drawn = DrawPrimitives(processing_result);
-  if (getenv("GLES_DOUBLE_DRAW") && getenv("GLES_DEBUG_VS_PS")) {
+  if (kEnv.double_draw && kEnv.debug_vs_ps) {
     readback("debug");
     GetFunctions().Disable(GL_SCISSOR_TEST);
     GetFunctions().ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1657,30 +1780,45 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     gl_state_.Invalidate();
     program_uniform_cache_.clear();
   }
+  prof_mark(g_prof_tail_seconds);
   return drawn;
 }
 
 bool GlesCommandProcessor::DrawPrimitives(
     const PrimitiveProcessor::ProcessingResult& processing_result) {
-  ++g_frame_draw_stats.gl_draws;
+  if (kEnv.log_frame_draws) {
+    ++g_frame_draw_stats.gl_draws;
+  }
   const GLenum host_primitive = PrimitiveTypeToGL(processing_result.host_primitive_type);
   const GLenum index_type = processing_result.host_index_format == xenos::IndexFormat::kInt16
                                 ? GL_UNSIGNED_SHORT
                                 : GL_UNSIGNED_INT;
-  // Drain errors from the binding work so the check below attributes only the draw.
-  while (GetFunctions().GetError() != GL_NO_ERROR) {
+  auto bind_element_buffer = [&](GLuint buffer) {
+    auto& state = gl_state_;
+    if (state.element_array_buffer_valid && state.element_array_buffer == buffer) {
+      return;
+    }
+    GetFunctions().BindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+    state.element_array_buffer = buffer;
+    state.element_array_buffer_valid = true;
+  };
+  const bool check_gl_errors = kEnv.check_gl_errors;
+  if (check_gl_errors) {
+    // Drain errors from the binding work so the check below attributes only the draw.
+    while (GetFunctions().GetError() != GL_NO_ERROR) {
+    }
   }
   switch (processing_result.index_buffer_type) {
     case PrimitiveProcessor::ProcessedIndexBufferType::kNone: {
-      GetFunctions().BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-      if (getenv("GLES_FORCE_INDEXED")) {
+      bind_element_buffer(0);
+      if (kEnv.force_indexed) {
         // The guest auto-indexed path relies on gl_VertexID; check whether the
         // backend handles it by feeding the same sequence as indices instead.
         std::vector<uint32_t> indices(processing_result.host_draw_vertex_count);
         for (uint32_t i = 0; i < indices.size(); ++i) {
           indices[i] = i;
         }
-        GetFunctions().BindBuffer(GL_ELEMENT_ARRAY_BUFFER, guest_index_buffer_);
+        bind_element_buffer(guest_index_buffer_);
         GetFunctions().BufferData(GL_ELEMENT_ARRAY_BUFFER,
                                   GLsizeiptr(indices.size() * sizeof(uint32_t)), indices.data(),
                                   GL_STREAM_DRAW);
@@ -1698,7 +1836,7 @@ bool GlesCommandProcessor::DrawPrimitives(
         // ES 3.0: guest memory is not bound as a buffer, so upload the raw
         // guest indices. The vertex shader endian-swaps gl_VertexIndex exactly
         // like with the guest buffer bound directly on the storage-buffer path.
-        GetFunctions().BindBuffer(GL_ELEMENT_ARRAY_BUFFER, guest_index_buffer_);
+        bind_element_buffer(guest_index_buffer_);
         GetFunctions().BufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(index_bytes),
                          memory_->TranslatePhysical(guest_index_base), GL_STREAM_DRAW);
         GetFunctions().DrawElements(host_primitive, GLsizei(processing_result.host_draw_vertex_count),
@@ -1717,7 +1855,7 @@ bool GlesCommandProcessor::DrawPrimitives(
       }
       const GLuint buffer = shared_memory_->buffer_for_address(guest_index_base);
       const GLintptr offset = shared_memory_->offset_for_address(guest_index_base);
-      GetFunctions().BindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+      bind_element_buffer(buffer);
       GetFunctions().DrawElements(host_primitive, GLsizei(processing_result.host_draw_vertex_count),
                          index_type, reinterpret_cast<const void*>(offset));
     } break;
@@ -1727,7 +1865,7 @@ bool GlesCommandProcessor::DrawPrimitives(
       }
       const auto buffer = primitive_processor_->GetConvertedIndexBuffer(
           processing_result.host_index_buffer_handle);
-      GetFunctions().BindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer.first);
+      bind_element_buffer(buffer.first);
       GetFunctions().DrawElements(host_primitive, GLsizei(processing_result.host_draw_vertex_count),
                          index_type, reinterpret_cast<const void*>(buffer.second));
     } break;
@@ -1735,7 +1873,7 @@ bool GlesCommandProcessor::DrawPrimitives(
     case PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForDMA: {
       const auto buffer = primitive_processor_->GetBuiltinIndexBuffer(
           processing_result.host_index_buffer_handle);
-      GetFunctions().BindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer.first);
+      bind_element_buffer(buffer.first);
       GetFunctions().DrawElements(host_primitive, GLsizei(processing_result.host_draw_vertex_count),
                          index_type, reinterpret_cast<const void*>(buffer.second));
     } break;
@@ -1743,16 +1881,18 @@ bool GlesCommandProcessor::DrawPrimitives(
       REXGPU_ERROR("GLES draw: unsupported index buffer type");
       return false;
   }
-  const GLenum draw_error = GetFunctions().GetError();
-  if (draw_error != GL_NO_ERROR) {
-    GLint current_program = 0;
-    GetFunctions().GetIntegerv(0x8B8D, &current_program);
-    REXGPU_ERROR(
-        "GLES draw: GL error 0x{:X} (program={}, prim={}, count={}, index_type={}, type={})",
-        uint32_t(draw_error), current_program, uint32_t(host_primitive),
-        processing_result.host_draw_vertex_count, uint32_t(index_type),
-        uint32_t(processing_result.index_buffer_type));
-    return false;
+  if (check_gl_errors) {
+    const GLenum draw_error = GetFunctions().GetError();
+    if (draw_error != GL_NO_ERROR) {
+      GLint current_program = 0;
+      GetFunctions().GetIntegerv(0x8B8D, &current_program);
+      REXGPU_ERROR(
+          "GLES draw: GL error 0x{:X} (program={}, prim={}, count={}, index_type={}, type={})",
+          uint32_t(draw_error), current_program, uint32_t(host_primitive),
+          processing_result.host_draw_vertex_count, uint32_t(index_type),
+          uint32_t(processing_result.index_buffer_type));
+      return false;
+    }
   }
   return true;
 }
@@ -1763,7 +1903,7 @@ void GlesCommandProcessor::ApplyRenderState(reg::RB_DEPTHCONTROL normalized_dept
   const RegisterFile& regs = *register_file_;
   auto& gl = GetFunctions();
   auto& state = gl_state_;
-  if (getenv("GLES_FORCE_STATE")) {
+  if (kEnv.force_state) {
     gl.Disable(GL_DEPTH_TEST);
     gl.Disable(GL_STENCIL_TEST);
     gl.Disable(GL_BLEND);
@@ -2018,7 +2158,7 @@ void GlesCommandProcessor::UpdateSystemConstantValues(
       flags |= SpirvShaderTranslator::kSysFlag_ConvertColor0ToGamma << i;
     }
   }
-  system_constants_.flags = getenv("GLES_ZERO_FLAGS") ? 0u : flags;
+  system_constants_.flags = kEnv.zero_flags ? 0u : flags;
 
   if (flags & SpirvShaderTranslator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad) {
     system_constants_.vertex_index_load_address = processing_result.guest_index_base;
@@ -2147,7 +2287,7 @@ void GlesCommandProcessor::SetStageConstants(const GlesProgram& program,
   const uint8_t* system_constants = reinterpret_cast<const uint8_t*>(&system_constants_);
   for (uint32_t stage = 0; stage < 2; ++stage) {
     const GlesProgram::StageUniforms& uniforms = program.stage_uniforms[stage];
-    if (stage == 1 && (!pixel_shader || getenv("GLES_SKIP_PS_CONSTANTS"))) {
+    if (stage == 1 && (!pixel_shader || kEnv.skip_ps_constants)) {
       continue;
     }
     ProgramUniformCache::Stage& stage_cache = program_cache.stages[stage];
@@ -2271,7 +2411,7 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
                                         const GlesShader* pixel_shader) {
   (void)vertex_shader;
   (void)pixel_shader;
-  if (getenv("GLES_ONLY_WHITE_UNIT0")) {
+  if (kEnv.only_white_unit0) {
     if (!debug_white_texture_) {
       const uint8_t white[4] = {255, 255, 255, 255};
       GetFunctions().GenTextures(1, &debug_white_texture_);
@@ -2286,7 +2426,7 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
     GetFunctions().BindSampler(0, 0);
     return true;
   }
-  if (getenv("GLES_LOG_DRAW_TEXTURES")) {
+  if (kEnv.log_draw_textures) {
     static uint32_t draws_logged = 0;
     if (draws_logged < 40) {
       ++draws_logged;
@@ -2318,7 +2458,7 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
   };
   static std::set<GLuint> logged_texture_programs;
   const bool log_textures =
-      getenv("GLES_LOG_BINDINGS") && logged_texture_programs.insert(program.program).second;
+      kEnv.log_bindings && logged_texture_programs.insert(program.program).second;
   if (program.samplers.size() > kGuestTextureUnitCount) {
     static bool logged_overflow = false;
     if (!logged_overflow) {
@@ -2335,7 +2475,7 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
     const GLenum target = GetTextureTargetForDimension(sampler.dimension);
     GLuint texture = texture_cache_->GetActiveBindingTexture(
         sampler.fetch_constant, sampler.dimension, sampler.is_signed);
-    if (getenv("GLES_DEBUG_TEXTURE") && debug_white_texture_) {
+    if (kEnv.debug_texture && debug_white_texture_) {
       texture = debug_white_texture_;
     }
     auto& unit_state = gl_state_.texture_units[texture_unit];
@@ -2349,7 +2489,7 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
       unit_state.swizzle_valid = false;
     }
     const uint32_t swizzle = texture_cache_->GetActiveBindingSwizzle(sampler.fetch_constant);
-    if (!getenv("GLES_NO_SWIZZLE") &&
+    if (!kEnv.no_swizzle &&
         (!unit_state.swizzle_valid || unit_state.swizzle != swizzle)) {
       if (!texture_changed) {
         GetFunctions().ActiveTexture(GLenum(GL_TEXTURE0 + texture_unit));
@@ -2365,7 +2505,7 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
     shader_sampler_binding.mip_filter = sampler.mip_filter;
     shader_sampler_binding.aniso_filter = sampler.aniso_filter;
     const GLuint sampler_object =
-        getenv("GLES_NO_SAMPLER")
+        kEnv.no_sampler
             ? 0
             : texture_cache_->GetOrCreateSampler(
                   texture_cache_->GetSamplerParameters(shader_sampler_binding));
@@ -2396,7 +2536,7 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
   }
   if (program.debug_sampler_location >= 0 && debug_white_texture_) {
     GLuint debug_texture = debug_white_texture_;
-    if (getenv("GLES_SAMPLE_GUEST")) {
+    if (kEnv.sample_guest) {
       debug_texture =
           texture_cache_->GetActiveBindingTexture(0, xenos::FetchOpDimension::k2D, false);
     }
@@ -2415,32 +2555,37 @@ void GlesCommandProcessor::UploadMemoryUniform(GLuint program, GLint location, c
   const uint32_t count = SpirvShaderTranslator::Features::kVertexMemoryUniformCount;
   auto& cached = program_uniform_cache_[program].memory_uniforms[location];
   if (cached.size() != count) {
+    // GL initializes uniforms to zero; the cache mirrors the GL array so an
+    // unchanged prefix can be skipped.
     cached.assign(count, 0);
   }
   const uint32_t copy_count = data ? std::min(dword_count, count) : 0;
-  bool changed = !uniform_cache_enabled_;
-  if (!changed) {
-    if (copy_count && std::memcmp(cached.data(), data, size_t(copy_count) * 4) != 0) {
-      changed = true;
-    } else {
-      for (uint32_t i = copy_count; i < count; ++i) {
+  if (!copy_count) {
+    // Invalid/empty fetch constant: clear the array so clamped out-of-window
+    // reads don't see stale data.
+    bool changed = !uniform_cache_enabled_;
+    if (!changed) {
+      for (uint32_t i = 0; i < count; ++i) {
         if (cached[i] != 0) {
           changed = true;
           break;
         }
       }
     }
-  }
-  if (!changed) {
+    if (changed) {
+      std::fill(cached.begin(), cached.end(), 0);
+      GetFunctions().Uniform1uiv(location, GLsizei(count), cached.data());
+    }
     return;
   }
-  if (copy_count) {
-    std::memcpy(cached.data(), data, size_t(copy_count) * 4);
+  // Upload only the dwords this draw actually uses (for batched 4-vertex UI
+  // quads that is tens of elements instead of the full 384-element array).
+  if (uniform_cache_enabled_ &&
+      std::memcmp(cached.data(), data, size_t(copy_count) * 4) == 0) {
+    return;
   }
-  if (copy_count < count) {
-    std::memset(cached.data() + copy_count, 0, size_t(count - copy_count) * 4);
-  }
-  GetFunctions().Uniform1uiv(location, GLsizei(count), cached.data());
+  std::memcpy(cached.data(), data, size_t(copy_count) * 4);
+  GetFunctions().Uniform1uiv(location, GLsizei(copy_count), cached.data());
 }
 
 GLuint GlesCommandProcessor::UploadUintTexture(VertexMemoryTexture& destination, const void* data,
@@ -2461,7 +2606,7 @@ GLuint GlesCommandProcessor::UploadUintTexture(VertexMemoryTexture& destination,
   // Debug knob: only the first dwords are uploaded, to check whether the size of
   // the allocation is what makes the vertex shader's fetches fail.
   uint32_t upload_dwords = dword_count;
-  if (const char* max_dwords = getenv("GLES_VFETCH_MAX_DWORDS")) {
+  if (const char* max_dwords = kEnv.vfetch_max_dwords) {
     upload_dwords = std::min(upload_dwords, uint32_t(atoi(max_dwords)));
   }
   const uint32_t upload_height = std::max(1u, (upload_dwords + kWidth - 1) / kWidth);
@@ -2515,7 +2660,7 @@ bool GlesCommandProcessor::BindVertexMemoryTextures(const GlesProgram& program,
   if (!pipeline_cache_->uses_texture_memory()) {
     return true;
   }
-  const bool log_bindings = getenv("GLES_LOG_BINDINGS") != nullptr;
+  const bool log_bindings = kEnv.log_bindings;
   ProgramUniformCache& program_cache = program_uniform_cache_[program.program];
   auto set_int_uniform = [&](int32_t location, int32_t value) {
     if (location < 0) {
@@ -2554,7 +2699,7 @@ bool GlesCommandProcessor::BindVertexMemoryTextures(const GlesProgram& program,
   const uint32_t memory_unit_base =
       std::max(uint32_t(program.samplers.size()), kMemoryUnitFloor);
   uint32_t texture_unit = memory_unit_base;
-  if (const char* override_unit = getenv("GLES_MEMORY_UNIT_OVERRIDE")) {
+  if (const char* override_unit = kEnv.memory_unit_override) {
     texture_unit = uint32_t(atoi(override_unit));
   }
   for (const GlesProgram::VertexMemorySamplerBinding& sampler :
@@ -2590,7 +2735,7 @@ bool GlesCommandProcessor::BindVertexMemoryTextures(const GlesProgram& program,
       continue;
     }
     if (texture_unit >= memory_unit_base + kVertexMemoryUnitCount &&
-        !getenv("GLES_MEMORY_UNIT_OVERRIDE")) {
+        (kEnv.memory_unit_override == nullptr)) {
       break;
     }
     GLuint texture = 0;
@@ -2607,7 +2752,7 @@ bool GlesCommandProcessor::BindVertexMemoryTextures(const GlesProgram& program,
           register_file_->GetVertexFetch(sampler.fetch_constant);
       if (vfetch.type == xenos::FetchConstantType::kVertex && vfetch.size &&
           vfetch.address < (SharedMemory::kBufferSize >> 2)) {
-        if (getenv("GLES_LOG_VFETCH_VERTS")) {
+        if (kEnv.log_vfetch_verts) {
           static uint32_t vfetch_dumps = 0;
           if (vfetch_dumps < 40) {
             ++vfetch_dumps;
@@ -2703,7 +2848,7 @@ bool GlesCommandProcessor::IssueCopy() {
   // Diagnostic: measure the frame without the EDRAM readback. The presented
   // image comes from guest memory (the resolved texture), so this renders
   // black; it only isolates the resolve cost.
-  if (getenv("GLES_SKIP_RESOLVE")) {
+  if (kEnv.skip_resolve) {
     return true;
   }
   static uint32_t logged_copies = 0;
@@ -2779,7 +2924,7 @@ void GlesCommandProcessor::PresentSwapTexture(GLuint texture, GLenum target, uin
   GetFunctions().BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, present_framebuffer_);
   GetFunctions().Viewport(0, 0, GLsizei(drawable_width), GLsizei(drawable_height));
-  if (getenv("GLES_DEBUG_QUAD")) {
+  if (kEnv.debug_quad) {
     GLuint debug_vs = 0, debug_fs = 0;
     const char* debug_vs_source =
         "#version 300 es\n"
@@ -2852,7 +2997,7 @@ void GlesCommandProcessor::PresentRenderTargetTexture(GLuint texture, uint32_t w
   GetFunctions().BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, present_framebuffer_);
   GetFunctions().Viewport(0, 0, GLsizei(drawable_width), GLsizei(drawable_height));
-  if (getenv("GLES_DEBUG_QUAD")) {
+  if (kEnv.debug_quad) {
     GLuint debug_vs = 0, debug_fs = 0;
     const char* debug_vs_source =
         "#version 300 es\n"
@@ -2894,7 +3039,7 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
                                      uint32_t frontbuffer_height) {
   FlushDrawBatch();
   frame_draw_index_ = 0;
-  if (getenv("GLES_LOG_FRAME_DRAWS")) {
+  if (kEnv.log_frame_draws) {
     std::string detail;
     detail += " programs:";
     for (const auto& entry : g_frame_draw_stats.programs) {
@@ -2932,6 +3077,24 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
   timings.resolve_seconds = g_resolve_seconds_accumulated;
   timings.readback_seconds = g_resolve_readback_seconds;
   timings.draw_calls = g_draw_calls_accumulated;
+  const double prof_prep = g_prof_prep_seconds;
+  const double prof_compat = g_prof_compat_seconds;
+  const double prof_rt = g_prof_rt_seconds;
+  const double prof_bind = g_prof_bind_seconds;
+  const double prof_tail = g_prof_tail_seconds;
+  const double prof_flush = g_prof_flush_seconds;
+  const double prof_flush_uniform = g_prof_flush_uniform_seconds;
+  const double prof_flush_draw = g_prof_flush_draw_seconds;
+  const double prof_present = g_prof_present_seconds;
+  g_prof_prep_seconds = 0.0;
+  g_prof_flush_uniform_seconds = 0.0;
+  g_prof_flush_draw_seconds = 0.0;
+  g_prof_present_seconds = 0.0;
+  g_prof_compat_seconds = 0.0;
+  g_prof_rt_seconds = 0.0;
+  g_prof_bind_seconds = 0.0;
+  g_prof_tail_seconds = 0.0;
+  g_prof_flush_seconds = 0.0;
   timings.texture_loads = g_texture_load_count;
   timings.texture_bytes = g_texture_load_bytes;
   timings.resolve_readback_calls = g_resolve_readback_calls;
@@ -2954,7 +3117,7 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
 
   OnGlesStatsOverlaySwap(timings, frame_seconds);
 
-  if (getenv("GLES_LOG_FPS")) {
+  if (kEnv.log_fps) {
     static uint32_t swaps = 0;
     static uint32_t logged_swaps = 0;
     static double frame_seconds_sum = 0.0;
@@ -2966,6 +3129,15 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
     static double resolve_seconds_sum = 0.0;
     static double readback_seconds_sum = 0.0;
     static uint64_t draw_calls_sum = 0;
+    static double prof_prep_sum = 0.0;
+    static double prof_compat_sum = 0.0;
+    static double prof_rt_sum = 0.0;
+    static double prof_bind_sum = 0.0;
+    static double prof_tail_sum = 0.0;
+    static double prof_flush_sum = 0.0;
+    static double prof_flush_uniform_sum = 0.0;
+    static double prof_flush_draw_sum = 0.0;
+    static double prof_present_sum = 0.0;
     static uint64_t loads_sum = 0;
     static uint64_t load_bytes_sum = 0;
     static uint64_t readback_calls_sum = 0;
@@ -2980,6 +3152,15 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
     resolve_seconds_sum += timings.resolve_seconds;
     readback_seconds_sum += timings.readback_seconds;
     draw_calls_sum += timings.draw_calls;
+    prof_prep_sum += prof_prep;
+    prof_compat_sum += prof_compat;
+    prof_rt_sum += prof_rt;
+    prof_bind_sum += prof_bind;
+    prof_tail_sum += prof_tail;
+    prof_flush_sum += prof_flush;
+    prof_flush_uniform_sum += prof_flush_uniform;
+    prof_flush_draw_sum += prof_flush_draw;
+    prof_present_sum += prof_present;
     loads_sum += timings.texture_loads;
     load_bytes_sum += timings.texture_bytes;
     readback_calls_sum += timings.resolve_readback_calls;
@@ -3006,8 +3187,31 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
           std::max(0.0, draw_ms - uniform_ms - texture_ms), loads_sum, load_bytes_sum >> 10,
           resolve_ms, readback_seconds_sum * 1000.0 / double(frames), readback_calls_sum,
           readback_bytes_sum >> 10, std::max(0.0, frame_ms - draw_ms - resolve_ms));
+      if (kEnv.profile_draws) {
+        REXGPU_INFO(
+            "GLES draw profile: prep {:.2f} compat {:.2f} rt {:.2f} bind {:.2f} tail {:.2f} "
+            "flush {:.2f} (uniform {:.2f}, draw {:.2f}) present {:.2f} (ms/frame)",
+            prof_prep_sum * 1000.0 / double(frames),
+            prof_compat_sum * 1000.0 / double(frames),
+            prof_rt_sum * 1000.0 / double(frames),
+            prof_bind_sum * 1000.0 / double(frames),
+            prof_tail_sum * 1000.0 / double(frames),
+            prof_flush_sum * 1000.0 / double(frames),
+            prof_flush_uniform_sum * 1000.0 / double(frames),
+            prof_flush_draw_sum * 1000.0 / double(frames),
+            prof_present_sum * 1000.0 / double(frames));
+      }
       frame_seconds_sum = 0.0;
       draw_seconds_sum = 0.0;
+      prof_prep_sum = 0.0;
+      prof_compat_sum = 0.0;
+      prof_rt_sum = 0.0;
+      prof_bind_sum = 0.0;
+      prof_tail_sum = 0.0;
+      prof_flush_sum = 0.0;
+      prof_flush_uniform_sum = 0.0;
+      prof_flush_draw_sum = 0.0;
+      prof_present_sum = 0.0;
       uniform_seconds_sum = 0.0;
       texture_seconds_sum = 0.0;
       decode_seconds_sum = 0.0;
@@ -3022,7 +3226,7 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
       logged_swaps = swaps;
     }
   }
-  if (getenv("GLES_DEBUG_SWAP_READ") && render_target_cache_) {
+  if (kEnv.debug_swap_read && render_target_cache_) {
     static uint32_t logged_swap_reads = 0;
     if (logged_swap_reads < 20) {
       ++logged_swap_reads;
@@ -3114,6 +3318,8 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
   const GLuint guest_output_width = swap_texture ? swap_width : frontbuffer_width;
   const GLuint guest_output_height = swap_texture ? swap_height : frontbuffer_height;
 
+  const auto present_start = kEnv.profile_draws ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
   const bool presented = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, guest_output_width, guest_output_height,
       [this, swap_texture, swap_target, swap_width, swap_height, guest_output_width,
@@ -3127,8 +3333,16 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
         }
         return true;
       });
-  // Presentation resets viewport/scissor/blend and may draw the overlay.
+  if (kEnv.profile_draws) {
+    g_prof_present_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - present_start).count();
+  }
+  // Presentation resets viewport/scissor/blend and may draw the overlay, and
+  // binds other framebuffers for the final blit.
   gl_state_.Invalidate();
+  if (render_target_cache_) {
+    render_target_cache_->InvalidateFramebufferBinding();
+  }
 
   // Adaptive quality: if the smoothed frame time stays above the budget,
   // lower the texture decode cap and drop cached textures so the next loads
