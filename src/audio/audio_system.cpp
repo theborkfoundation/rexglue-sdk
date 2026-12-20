@@ -106,7 +106,9 @@ void AudioSystem::WorkerThreadMain() {
     // These handles signify the number of submitted samples. Once we reach
     // 64 samples, we wait until our audio backend releases a semaphore
     // (signaling a sample has finished playing)
-    auto result = rex::thread::WaitAny(wait_handles_, rex::countof(wait_handles_), true,
+    // Not alertable: this host worker does not deliver guest APCs; alertable
+    // waits poll in 1 ms slices and burned most of a core on the R36S.
+    auto result = rex::thread::WaitAny(wait_handles_, rex::countof(wait_handles_), false,
                                        std::chrono::milliseconds(500));
     if (result.first == rex::thread::WaitResult::kFailed) {
       REXAPU_WARN("AudioWorker: WaitAny failed");

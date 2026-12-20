@@ -314,7 +314,39 @@ bool GlesPresenter::MakeContextCurrentOnGlThread() {
                        static_cast<SDL_GLContext>(gl_context_));
     LinkSelfTest("GL thread, after release+remake");
   }
-  SDL_GL_SetSwapInterval(1);
+  int swap_interval = 1;
+  if (const char* swap_interval_env = std::getenv("GLES_SWAP_INTERVAL")) {
+    swap_interval = std::atoi(swap_interval_env);
+  }
+  const bool swap_interval_ok = SDL_GL_SetSwapInterval(swap_interval);
+  // SDL3's KMSDRM backend only stores the requested swap interval in its own
+  // variable and never calls eglSwapInterval; on the Mali EGL implementation
+  // eglSwapBuffers therefore kept blocking for vsync even with interval 0.
+  // Apply the interval to EGL directly (the SDL-selected libEGL is the Mali
+  // one via SDL_EGL_LIBRARY=libEGL.so on the R36S).
+  bool egl_swap_interval_called = false;
+  bool egl_swap_interval_ok = false;
+#if defined(__linux__)
+  if (swap_interval == 0) {
+    static void* egl_lib = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+    if (egl_lib) {
+      using GetCurrentDisplayFn = void* (*)(void);
+      using SwapIntervalFn = int32_t (*)(void*, int32_t);
+      auto get_current_display =
+          (GetCurrentDisplayFn)dlsym(egl_lib, "eglGetCurrentDisplay");
+      auto set_swap_interval = (SwapIntervalFn)dlsym(egl_lib, "eglSwapInterval");
+      if (get_current_display && set_swap_interval) {
+        void* display = get_current_display();
+        if (display) {
+          egl_swap_interval_called = true;
+          egl_swap_interval_ok = set_swap_interval(display, swap_interval) != 0;
+        }
+      }
+    }
+  }
+#endif
+  REXLOG_INFO("GLES presenter: swap interval {} (SDLR={}, EGLCALL={}, EGLOK={})", swap_interval,
+              swap_interval_ok, egl_swap_interval_called, egl_swap_interval_ok);
   return true;
 }
 

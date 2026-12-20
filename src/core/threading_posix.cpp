@@ -429,11 +429,18 @@ class PosixConditionBase {
         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
       }
 
+      // Sleep in sub-millisecond precision. Truncating the remaining time to
+      // whole milliseconds made every timeout shorter than 1 ms (including the
+      // 1 ms alertable poll slice) sleep for 0 ms, turning the multi-handle
+      // wait into a full-CPU spin on the R36S.
       if (timeout == std::chrono::milliseconds::max()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       } else {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+        auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(end_time - now);
+        if (remaining <= std::chrono::microseconds::zero()) {
+          return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+        }
+        auto sleep_time = std::min(remaining, std::chrono::microseconds(1000));
         std::this_thread::sleep_for(sleep_time);
       }
     }
