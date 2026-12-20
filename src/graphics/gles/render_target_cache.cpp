@@ -19,6 +19,7 @@
 #include <rex/graphics/gles/constants.h>
 #include <rex/graphics/gles/frame_stats.h>
 #include <rex/graphics/gles/render_target_cache.h>
+#include <rex/graphics/gles/shader.h>
 #include <rex/graphics/gles/shared_memory.h>
 #include <rex/graphics/gles/texture_cache.h>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -100,6 +101,28 @@ bool GlesRenderTargetCache::Initialize() {
 
 void GlesRenderTargetCache::Shutdown() {
   DestroyAllRenderTargets(true);
+  if (gpu_resolve_framebuffer_) {
+    GetFunctions().DeleteFramebuffers(1, &gpu_resolve_framebuffer_);
+    gpu_resolve_framebuffer_ = 0;
+  }
+  if (gpu_resolve_texture_) {
+    GetFunctions().DeleteTextures(1, &gpu_resolve_texture_);
+    gpu_resolve_texture_ = 0;
+  }
+  if (gpu_resolve_vao_) {
+    GetFunctions().DeleteVertexArrays(1, &gpu_resolve_vao_);
+    gpu_resolve_vao_ = 0;
+  }
+  if (gpu_resolve_program_) {
+    GetFunctions().DeleteProgram(gpu_resolve_program_);
+    gpu_resolve_program_ = 0;
+  }
+  gpu_resolve_texture_width_ = 0;
+  gpu_resolve_texture_height_ = 0;
+  gpu_resolved_valid_ = false;
+  bound_color_texture_ = 0;
+  bound_depth_texture_ = 0;
+  draw_framebuffer_valid_ = false;
   if (draw_framebuffer_) {
     GetFunctions().DeleteFramebuffers(1, &draw_framebuffer_);
     draw_framebuffer_ = 0;
@@ -112,11 +135,21 @@ void GlesRenderTargetCache::ClearCache() {
   last_update_color_texture_ = 0;
   last_update_depth_texture_ = 0;
   draw_width_ = draw_height_ = 0;
+  gpu_resolved_valid_ = false;
+  bound_color_texture_ = 0;
+  bound_depth_texture_ = 0;
+  draw_framebuffer_valid_ = false;
 }
 
 void GlesRenderTargetCache::DestroyRenderTarget(GlesRenderTarget* render_target) {
   if (!render_target) {
     return;
+  }
+  if (render_target->texture && (render_target->texture == bound_color_texture_ ||
+                                 render_target->texture == bound_depth_texture_)) {
+    bound_color_texture_ = 0;
+    bound_depth_texture_ = 0;
+    draw_framebuffer_valid_ = false;
   }
   if (render_target->framebuffer) {
     GetFunctions().DeleteFramebuffers(1, &render_target->framebuffer);
@@ -306,29 +339,37 @@ void GlesRenderTargetCache::BindDrawFramebuffer(RenderTarget* const* render_targ
     GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, 0);
     return;
   }
+
   GetFunctions().BindFramebuffer(GL_FRAMEBUFFER, draw_framebuffer_);
-  GetFunctions().FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_texture, 0);
-  GetFunctions().FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
-                             depth_texture, 0);
-  if (color_texture) {
-    const GLenum draw_buffer = GL_COLOR_ATTACHMENT0;
-    GetFunctions().DrawBuffers(1, &draw_buffer);
-  } else {
-    GetFunctions().DrawBuffers(1, &GL_NONE);
-  }
-  if (color_texture && getenv("GLES_GREEN_RT")) {
-    GetFunctions().Disable(GL_SCISSOR_TEST);
-    GetFunctions().ClearColor(0.0f, 1.0f, 0.0f, 1.0f);
-    GetFunctions().Clear(GL_COLOR_BUFFER_BIT);
-  }
-  const GLenum status = GetFunctions().CheckFramebufferStatus(GL_FRAMEBUFFER);
-  if (status != GL_FRAMEBUFFER_COMPLETE) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      REXGPU_ERROR("GLES render target cache: draw framebuffer incomplete (0x{:X})",
-                   uint32_t(status));
+  if (!draw_framebuffer_valid_ || bound_color_texture_ != color_texture ||
+      bound_depth_texture_ != depth_texture) {
+    GetFunctions().FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                        color_texture, 0);
+    GetFunctions().FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
+                                        depth_texture, 0);
+    if (color_texture) {
+      const GLenum draw_buffer = GL_COLOR_ATTACHMENT0;
+      GetFunctions().DrawBuffers(1, &draw_buffer);
+    } else {
+      GetFunctions().DrawBuffers(1, &GL_NONE);
     }
+    if (color_texture && getenv("GLES_GREEN_RT")) {
+      GetFunctions().Disable(GL_SCISSOR_TEST);
+      GetFunctions().ClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+      GetFunctions().Clear(GL_COLOR_BUFFER_BIT);
+    }
+    const GLenum status = GetFunctions().CheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXGPU_ERROR("GLES render target cache: draw framebuffer incomplete (0x{:X})",
+                     uint32_t(status));
+      }
+    }
+    bound_color_texture_ = color_texture;
+    bound_depth_texture_ = depth_texture;
+    draw_framebuffer_valid_ = true;
   }
 }
 
@@ -383,10 +424,205 @@ void GlesRenderTargetCache::ReadRenderTargetPixels(GlesRenderTarget& render_targ
   GetFunctions().BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 }
 
+bool GlesRenderTargetCache::EnsureGpuResolveResources(uint32_t width, uint32_t height) {
+  if (!gpu_resolve_available_) {
+    return false;
+  }
+  auto& gl = GetFunctions();
+  if (!gpu_resolve_program_) {
+    static constexpr char kVertexShader[] = R"(#version 300 es
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+    static constexpr char kFragmentShader[] = R"(#version 300 es
+precision highp float;
+uniform sampler2D u_src;
+uniform vec2 u_src_size;
+uniform int u_swap_rb;
+out vec4 o;
+void main() {
+  vec2 uv = vec2(gl_FragCoord.x / u_src_size.x,
+                 (u_src_size.y - gl_FragCoord.y) / u_src_size.y);
+  vec4 c = texture(u_src, uv);
+  if (u_swap_rb != 0) {
+    c = vec4(c.b, c.g, c.r, c.a);
+  }
+  o = c;
+}
+)";
+    GLuint vs = 0, fs = 0;
+    if (!CompileGlslEsShader(GL_VERTEX_SHADER, kVertexShader, vs) ||
+        !CompileGlslEsShader(GL_FRAGMENT_SHADER, kFragmentShader, fs)) {
+      if (vs) {
+        gl.DeleteShader(vs);
+      }
+      if (fs) {
+        gl.DeleteShader(fs);
+      }
+      gpu_resolve_available_ = false;
+      REXGPU_WARN("GLES render target cache: GPU resolve shader failed to compile; using CPU resolve");
+      return false;
+    }
+    gpu_resolve_program_ = gl.CreateProgram();
+    if (gpu_resolve_program_) {
+      gl.AttachShader(gpu_resolve_program_, vs);
+      gl.AttachShader(gpu_resolve_program_, fs);
+      gl.LinkProgram(gpu_resolve_program_);
+    }
+    gl.DeleteShader(vs);
+    gl.DeleteShader(fs);
+    GLint linked = 0;
+    if (gpu_resolve_program_) {
+      gl.GetProgramiv(gpu_resolve_program_, GL_LINK_STATUS, &linked);
+    }
+    if (!linked) {
+      if (gpu_resolve_program_) {
+        gl.DeleteProgram(gpu_resolve_program_);
+        gpu_resolve_program_ = 0;
+      }
+      gpu_resolve_available_ = false;
+      REXGPU_WARN("GLES render target cache: GPU resolve shader failed to link; using CPU resolve");
+      return false;
+    }
+    gpu_resolve_u_src_ = gl.GetUniformLocation(gpu_resolve_program_, "u_src");
+    gpu_resolve_u_src_size_ = gl.GetUniformLocation(gpu_resolve_program_, "u_src_size");
+    gpu_resolve_u_swap_rb_ = gl.GetUniformLocation(gpu_resolve_program_, "u_swap_rb");
+    gl.GenVertexArrays(1, &gpu_resolve_vao_);
+    if (!gpu_resolve_vao_) {
+      gl.DeleteProgram(gpu_resolve_program_);
+      gpu_resolve_program_ = 0;
+      gpu_resolve_available_ = false;
+      REXGPU_WARN("GLES render target cache: failed to create the GPU resolve VAO; using CPU resolve");
+      return false;
+    }
+  }
+
+  if (!gpu_resolve_texture_ || gpu_resolve_texture_width_ != width ||
+      gpu_resolve_texture_height_ != height) {
+    if (gpu_resolve_framebuffer_) {
+      gl.DeleteFramebuffers(1, &gpu_resolve_framebuffer_);
+      gpu_resolve_framebuffer_ = 0;
+    }
+    if (gpu_resolve_texture_) {
+      gl.DeleteTextures(1, &gpu_resolve_texture_);
+      gpu_resolve_texture_ = 0;
+    }
+    gl.GenTextures(1, &gpu_resolve_texture_);
+    if (!gpu_resolve_texture_) {
+      gpu_resolve_available_ = false;
+      return false;
+    }
+    gl.ActiveTexture(GLenum(GL_TEXTURE0 + kScratchTextureUnit));
+    gl.BindTexture(GL_TEXTURE_2D, gpu_resolve_texture_);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(width), GLsizei(height), 0, GL_RGBA,
+                  GL_UNSIGNED_BYTE, nullptr);
+    if (gl.GetError() != GL_NO_ERROR) {
+      gl.DeleteTextures(1, &gpu_resolve_texture_);
+      gpu_resolve_texture_ = 0;
+      gpu_resolve_available_ = false;
+      REXGPU_WARN("GLES render target cache: failed to allocate the GPU resolve texture; using CPU resolve");
+      return false;
+    }
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl.GenFramebuffers(1, &gpu_resolve_framebuffer_);
+    if (!gpu_resolve_framebuffer_) {
+      gl.DeleteTextures(1, &gpu_resolve_texture_);
+      gpu_resolve_texture_ = 0;
+      gpu_resolve_available_ = false;
+      return false;
+    }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, gpu_resolve_framebuffer_);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                            gpu_resolve_texture_, 0);
+    const GLenum status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+      gl.DeleteFramebuffers(1, &gpu_resolve_framebuffer_);
+      gpu_resolve_framebuffer_ = 0;
+      gl.DeleteTextures(1, &gpu_resolve_texture_);
+      gpu_resolve_texture_ = 0;
+      gpu_resolve_available_ = false;
+      REXGPU_WARN("GLES render target cache: GPU resolve framebuffer incomplete (0x{:X}); using CPU resolve",
+                  uint32_t(status));
+      return false;
+    }
+    gpu_resolve_texture_width_ = width;
+    gpu_resolve_texture_height_ = height;
+  }
+  return true;
+}
+
+bool GlesRenderTargetCache::RenderGpuResolveCopy(GLuint source_texture, uint32_t source_width,
+                                                 uint32_t source_height, uint32_t width,
+                                                 uint32_t height, bool swap_rb) {
+  if (!source_texture || !source_width || !source_height || !width || !height) {
+    return false;
+  }
+  constexpr GLint kQueryCurrentProgram = 0x8B8D;
+  constexpr GLint kQueryVertexArrayBinding = 0x85B5;
+  auto& gl = GetFunctions();
+  GLint prev_active_tex = GL_TEXTURE0;
+  GLint prev_program = 0;
+  GLint prev_vao = 0;
+  GLint prev_tex = 0;
+  GLint prev_sampler = 0;
+  gl.GetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+  gl.GetIntegerv(kQueryCurrentProgram, &prev_program);
+  gl.GetIntegerv(kQueryVertexArrayBinding, &prev_vao);
+  gl.ActiveTexture(GLenum(GL_TEXTURE0 + kScratchTextureUnit));
+  gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+  gl.GetIntegerv(GL_SAMPLER_BINDING, &prev_sampler);
+
+  const bool ok = EnsureGpuResolveResources(width, height);
+  if (ok) {
+    gl.BindFramebuffer(GL_FRAMEBUFFER, gpu_resolve_framebuffer_);
+    gl.Viewport(0, 0, GLsizei(width), GLsizei(height));
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.Disable(GL_STENCIL_TEST);
+    gl.Disable(GL_CULL_FACE);
+    gl.Disable(GL_BLEND);
+    gl.Disable(GL_DITHER);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.UseProgram(gpu_resolve_program_);
+    gl.ActiveTexture(GLenum(GL_TEXTURE0 + kScratchTextureUnit));
+    gl.BindTexture(GL_TEXTURE_2D, source_texture);
+    gl.BindSampler(kScratchTextureUnit, 0);
+    if (gpu_resolve_u_src_ >= 0) {
+      gl.Uniform1i(gpu_resolve_u_src_, GLint(kScratchTextureUnit));
+    }
+    if (gpu_resolve_u_src_size_ >= 0) {
+      gl.Uniform2f(gpu_resolve_u_src_size_, float(source_width), float(source_height));
+    }
+    if (gpu_resolve_u_swap_rb_ >= 0) {
+      gl.Uniform1i(gpu_resolve_u_swap_rb_, swap_rb ? 1 : 0);
+    }
+    gl.BindVertexArray(gpu_resolve_vao_);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+  }
+
+  gl.BindVertexArray(GLuint(prev_vao));
+  gl.UseProgram(GLuint(prev_program));
+  gl.BindTexture(GL_TEXTURE_2D, GLuint(prev_tex));
+  gl.BindSampler(kScratchTextureUnit, GLuint(prev_sampler));
+  gl.ActiveTexture(GLenum(prev_active_tex));
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+  return ok;
+}
+
 bool GlesRenderTargetCache::ResolveCopy(const memory::Memory& memory,
                                         const draw_util::ResolveInfo& resolve_info,
                                         uint32_t& written_address_out,
-                                        uint32_t& written_length_out) {
+                                        uint32_t& written_length_out, bool& gpu_resolved_out) {
+  gpu_resolved_out = false;
   const uint32_t dest_bpe_log2 =
       rex::log2_floor(FormatInfo::Get(xenos::TextureFormat(resolve_info.copy_dest_info.copy_dest_format))
                           ->bits_per_pixel >> 3);
@@ -411,10 +647,76 @@ bool GlesRenderTargetCache::ResolveCopy(const memory::Memory& memory,
   constexpr uint32_t kTileHeight = xenos::kEdramTileHeightSamples;
   const uint32_t dump_width = dump_row_length * kTileWidth;
   const uint32_t dump_height = dump_rows * kTileHeight;
-  resolve_dump_.assign(size_t(dump_width) * dump_height * 4, 0);
+
+  const auto& regs = register_file();
+  const uint32_t copy_dest_base = regs[XE_GPU_REG_RB_COPY_DEST_BASE];
+  const auto rb_copy_dest_pitch = regs.Get<reg::RB_COPY_DEST_PITCH>();
+  const auto rb_copy_dest_info = regs.Get<reg::RB_COPY_DEST_INFO>();
+  const uint32_t dest_pitch = rb_copy_dest_pitch.copy_dest_pitch;
+  const uint32_t copy_width = resolve_info.coordinate_info.width_div_8 * 8;
+  const uint32_t copy_height = resolve_info.height_div_8 * 8;
+  const uint32_t dest_origin_x = resolve_info.copy_dest_coordinate_info.offset_x_div_8 * 8;
+  const uint32_t dest_origin_y = resolve_info.copy_dest_coordinate_info.offset_y_div_8 * 8;
+  const uint32_t source_origin_x = resolve_info.coordinate_info.edram_offset_x_div_8 * 8;
+  const uint32_t source_origin_y = resolve_info.coordinate_info.edram_offset_y_div_8 * 8;
+  if (source_origin_x + copy_width > dump_width || source_origin_y + copy_height > dump_height) {
+    REXGPU_ERROR("GLES render target cache: resolve copy outside the EDRAM dump");
+    return false;
+  }
+  const uint32_t copy_end = resolve_info.copy_dest_extent_start +
+                            resolve_info.copy_dest_extent_length;
+  if (copy_end > SharedMemory::kBufferSize) {
+    return false;
+  }
 
   GetResolveCopyRectanglesToDump(dump_base, dump_row_length, dump_rows, dump_pitch,
                                  resolve_rectangles_);
+
+  // Fast path: a full-frame 32-bit color resolve to the current swap texture
+  // can stay entirely on the GPU. The frame is copied from the render target
+  // into a linear RGBA texture (matching the CPU-decoded swap texture layout
+  // and channel order), avoiding glReadPixels and the per-frame decode/upload.
+  if (!getenv("GLES_NO_GPU_RESOLVE") && !resolve_info.IsCopyingDepth() &&
+      resolve_info.copy_dest_info.copy_dest_format == xenos::ColorFormat::k_8_8_8_8 &&
+      resolve_info.copy_dest_info.copy_dest_endian == xenos::Endian128::kNone &&
+      draw_resolution_scale_x() == 1 && draw_resolution_scale_y() == 1 &&
+      dest_origin_x == 0 && dest_origin_y == 0 && source_origin_x == 0 && source_origin_y == 0 &&
+      dest_pitch == copy_width && resolve_info.copy_dest_base == resolve_info.copy_dest_extent_start &&
+      dump_row_length * kTileWidth == copy_width && dump_rows * kTileHeight == copy_height &&
+      dump_width == copy_width && dump_height == copy_height &&
+      resolve_rectangles_.size() == 1) {
+    const ResolveCopyDumpRectangle& rectangle = resolve_rectangles_[0];
+    auto* render_target = static_cast<GlesRenderTarget*>(rectangle.render_target);
+    if (render_target && !render_target->is_depth &&
+        render_target->internal_format == GL_RGBA8 &&
+        render_target->key().GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
+        render_target->key().msaa_samples == xenos::MsaaSamples::k1X &&
+        render_target->width == copy_width && render_target->height >= copy_height &&
+        rectangle.row_first == 0 && rectangle.rows * kTileHeight == copy_height &&
+        rectangle.row_first_start == 0 && rectangle.row_last_end * kTileWidth == copy_width) {
+      if (RenderGpuResolveCopy(render_target->texture, render_target->width,
+                               render_target->height, copy_width, copy_height,
+                               resolve_info.copy_dest_info.copy_dest_swap != 0)) {
+        gpu_resolved_valid_ = true;
+        gpu_resolved_address_ = resolve_info.copy_dest_base;
+        gpu_resolved_width_ = copy_width;
+        gpu_resolved_height_ = copy_height;
+        gpu_resolved_format_ = xenos::TextureFormat::k_8_8_8_8;
+        gpu_resolved_out = true;
+        written_address_out = 0;
+        written_length_out = 0;
+        if (!gpu_resolve_logged_) {
+          gpu_resolve_logged_ = true;
+          REXGPU_INFO("GLES: GPU-side resolve path active ({}x{} k_8_8_8_8, swap_rb={})",
+                      copy_width, copy_height,
+                      int(resolve_info.copy_dest_info.copy_dest_swap != 0));
+        }
+        return true;
+      }
+    }
+  }
+
+  resolve_dump_.assign(size_t(dump_width) * dump_height * 4, 0);
   for (const ResolveCopyDumpRectangle& rectangle : resolve_rectangles_) {
     auto* render_target = static_cast<GlesRenderTarget*>(rectangle.render_target);
     if (!render_target) {
@@ -501,27 +803,6 @@ bool GlesRenderTargetCache::ResolveCopy(const memory::Memory& memory,
 
 
   // Copy the dumped EDRAM pixels to the guest destination texture.
-  const auto& regs = register_file();
-  const uint32_t copy_dest_base = regs[XE_GPU_REG_RB_COPY_DEST_BASE];
-  const auto rb_copy_dest_pitch = regs.Get<reg::RB_COPY_DEST_PITCH>();
-  const auto rb_copy_dest_info = regs.Get<reg::RB_COPY_DEST_INFO>();
-  const uint32_t dest_pitch = rb_copy_dest_pitch.copy_dest_pitch;
-  const uint32_t copy_width = resolve_info.coordinate_info.width_div_8 * 8;
-  const uint32_t copy_height = resolve_info.height_div_8 * 8;
-  const uint32_t dest_origin_x = resolve_info.copy_dest_coordinate_info.offset_x_div_8 * 8;
-  const uint32_t dest_origin_y = resolve_info.copy_dest_coordinate_info.offset_y_div_8 * 8;
-  const uint32_t source_origin_x = resolve_info.coordinate_info.edram_offset_x_div_8 * 8;
-  const uint32_t source_origin_y = resolve_info.coordinate_info.edram_offset_y_div_8 * 8;
-  if (source_origin_x + copy_width > dump_width || source_origin_y + copy_height > dump_height) {
-    REXGPU_ERROR("GLES render target cache: resolve copy outside the EDRAM dump");
-    return false;
-  }
-
-  const uint32_t copy_end = resolve_info.copy_dest_extent_start +
-                            resolve_info.copy_dest_extent_length;
-  if (copy_end > SharedMemory::kBufferSize) {
-    return false;
-  }
   uint8_t* destination = memory.TranslatePhysical(copy_dest_base);
   for (uint32_t y = 0; y < copy_height; ++y) {
     const uint8_t* source_row =
@@ -662,10 +943,13 @@ bool GlesRenderTargetCache::Resolve(const memory::Memory& memory, GlesSharedMemo
     return true;
   }
 
+  gpu_resolved_valid_ = false;
   bool copied = true;
+  bool gpu_resolved = false;
   if (resolve_info.copy_dest_extent_length) {
-    copied = ResolveCopy(memory, resolve_info, written_address_out, written_length_out);
-    if (copied && written_length_out) {
+    copied = ResolveCopy(memory, resolve_info, written_address_out, written_length_out,
+                         gpu_resolved);
+    if (copied && written_length_out && !gpu_resolved) {
       // Keep the shared-memory (SSBO) mirror in sync and let the texture cache
       // know the data came from the GPU.
       shared_memory.WriteRangeFromGuestMemory(written_address_out, written_length_out);

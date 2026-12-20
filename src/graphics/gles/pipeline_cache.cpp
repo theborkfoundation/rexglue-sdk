@@ -148,11 +148,12 @@ bool GlesPipelineCache::Initialize() {
   // untouched (0) and setting GL_INVALID_ENUM.
   while (GetFunctions().GetError() != GL_NO_ERROR) {
   }
-  uses_texture_memory_ = max_storage_block_size <= 0;
-  // The R36S intentionally uses the ES 3.0 vertex-memory path even though its
-  // Mali driver advertises ES 3.2: mirroring the 512 MB guest address space as
-  // storage buffers exhausts the 1 GB device (and the Mali blob refuses the
-  // large allocations), while per-draw vertex/index uploads do not.
+  // Prefer the ES 3.0 vertex-memory path (plain uniform arrays / vertex
+  // textures) by default. The ES 3.1+ storage-buffer mirror costs a per-draw
+  // range request/upload into a huge SSBO, which dominates CPU time on
+  // draw-call-heavy UI frames (500+ draws) and also exhausts the R36S's 1 GB
+  // RAM. Set GLES_FORCE_SSBO=1 to opt back into the storage-buffer path.
+  uses_texture_memory_ = max_storage_block_size <= 0 || !EnvEnabled("GLES_FORCE_SSBO");
   if (EnvEnabled("GLES_FORCE_TEXTURE_MEMORY")) {
     uses_texture_memory_ = true;
   }

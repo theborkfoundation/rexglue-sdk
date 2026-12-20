@@ -32,6 +32,7 @@ bool GlesSharedMemory::Initialize() {
   }
 
   buffers_.resize(storage_buffer_count(), 0);
+  bound_buffers_.assign(buffers_.size(), 0);
 
   // Slices are allocated when a draw first needs them. The R36S has 1 GB of
   // RAM and its Mali blob refuses large SSBO allocations, so reserving the
@@ -77,6 +78,7 @@ void GlesSharedMemory::Shutdown() {
     GetFunctions().DeleteBuffers(GLsizei(buffers_.size()), buffers_.data());
     buffers_.clear();
   }
+  bound_buffers_.clear();
   ShutdownCommon();
 }
 
@@ -86,8 +88,14 @@ void GlesSharedMemory::ClearCache() {
 }
 
 void GlesSharedMemory::Bind() {
+  if (bound_buffers_.size() != buffers_.size()) {
+    bound_buffers_.assign(buffers_.size(), 0);
+  }
   for (size_t i = 0; i < buffers_.size(); ++i) {
-    GetFunctions().BindBufferBase(GL_SHADER_STORAGE_BUFFER, GLuint(i), buffers_[i]);
+    if (buffers_[i] != bound_buffers_[i]) {
+      GetFunctions().BindBufferBase(GL_SHADER_STORAGE_BUFFER, GLuint(i), buffers_[i]);
+      bound_buffers_[i] = buffers_[i];
+    }
   }
 }
 

@@ -168,6 +168,10 @@ void GlesTextureCache::Shutdown() {
     GetFunctions().DeleteSamplers(1, &sampler_pair.second);
   }
   samplers_.clear();
+  if (swap_blit_framebuffer_) {
+    GetFunctions().DeleteFramebuffers(1, &swap_blit_framebuffer_);
+    swap_blit_framebuffer_ = 0;
+  }
   DestroyAllTextures(true);
 }
 
@@ -276,6 +280,104 @@ GLuint GlesTextureCache::RequestSwapTexture(uint32_t& width_out, uint32_t& heigh
   height_out = texture->key().GetHeight();
   format_out = texture->key().format;
   return texture->name();
+}
+
+bool GlesTextureCache::IsSwapTextureRange(uint32_t address, uint32_t width, uint32_t height,
+                                          xenos::TextureFormat format) const {
+  const auto& regs = register_file();
+  xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
+  TextureKey key;
+  BindingInfoFromFetchConstant(fetch, key, nullptr);
+  if (!key.is_valid || key.scaled_resolve || key.dimension != xenos::DataDimension::k2DOrStacked ||
+      key.mip_max_level != 0) {
+    return false;
+  }
+  return (key.base_page << 12) == address && key.GetWidth() == width &&
+         key.GetHeight() == height && key.format == format;
+}
+
+bool GlesTextureCache::UpdateSwapTextureFromGpuResolved(uint32_t address, uint32_t width,
+                                                        uint32_t height,
+                                                        xenos::TextureFormat format,
+                                                        GLuint source_fbo) {
+  if (!IsSwapTextureRange(address, width, height, format) || !source_fbo || !width || !height) {
+    return false;
+  }
+  const auto& regs = register_file();
+  xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
+  TextureKey key;
+  BindingInfoFromFetchConstant(fetch, key, nullptr);
+  auto& gl = GetFunctions();
+  GLint prev_active_tex = GL_TEXTURE0;
+  gl.GetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+  GlesTexture* texture = static_cast<GlesTexture*>(FindOrCreateTexture(key));
+  if (!texture || !texture->EnsureCreated()) {
+    gl.ActiveTexture(GLenum(prev_active_tex));
+    return false;
+  }
+  // EnsureCreated only creates the GL object; the swap texture needs level 0
+  // storage before it can be attached to a framebuffer for the blit.
+  if ((texture->uploaded_level_mask() & 1u) == 0) {
+    gl.ActiveTexture(GLenum(GL_TEXTURE0 + kScratchTextureUnit));
+    gl.BindTexture(texture->target(), texture->name());
+    bool allocated = false;
+    if (texture->target() == GL_TEXTURE_2D_ARRAY) {
+      gl.TexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, GLsizei(width), GLsizei(height), 1, 0,
+                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      allocated = true;
+    } else if (texture->target() == GL_TEXTURE_2D) {
+      gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(width), GLsizei(height), 0, GL_RGBA,
+                    GL_UNSIGNED_BYTE, nullptr);
+      allocated = true;
+    }
+    if (!allocated || gl.GetError() != GL_NO_ERROR) {
+      REXGPU_ERROR("GLES texture cache: failed to allocate the GPU-resolved swap texture");
+      gl.ActiveTexture(GLenum(prev_active_tex));
+      return false;
+    }
+  }
+  if (!swap_blit_framebuffer_) {
+    gl.GenFramebuffers(1, &swap_blit_framebuffer_);
+    if (!swap_blit_framebuffer_) {
+      REXGPU_ERROR("GLES texture cache: failed to create the swap blit framebuffer");
+      gl.ActiveTexture(GLenum(prev_active_tex));
+      return false;
+    }
+  }
+  gl.BindFramebuffer(GL_FRAMEBUFFER, swap_blit_framebuffer_);
+  if (texture->target() == GL_TEXTURE_2D_ARRAY) {
+    gl.FramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture->name(), 0, 0);
+  } else {
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture->target(),
+                            texture->name(), 0);
+  }
+  if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      REXGPU_WARN("GLES texture cache: GPU-resolved swap destination framebuffer is incomplete");
+    }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.ActiveTexture(GLenum(prev_active_tex));
+    return false;
+  }
+  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, source_fbo);
+  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, swap_blit_framebuffer_);
+  gl.Disable(GL_SCISSOR_TEST);
+  gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  gl.BlitFramebuffer(0, 0, GLint(width), GLint(height), 0, 0, GLint(width), GLint(height),
+                     GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  gl.ActiveTexture(GLenum(prev_active_tex));
+
+  texture->SetUploadedLevelCount(1);
+  texture->MarkLevelUploaded(0);
+  texture->SetHostMemoryUsageFromCache(uint64_t(width) * height * 4);
+  texture->MarkAsUsed();
+  MakeTextureUpToDateAndWatch(*texture);
+  return true;
 }
 
 bool GlesTextureCache::IsSupportedTextureFormat(xenos::TextureFormat format) const {
@@ -406,12 +508,6 @@ void GlesTextureCache::ApplySwizzle(GLenum target, uint32_t host_swizzle) {
   for (uint32_t i = 0; i < 4; ++i) {
     const GLenum component = SwizzleComponentToGL((host_swizzle >> (3 * i)) & 0b111);
     GetFunctions().TexParameteri(target, kParameters[i], GLint(component));
-    const GLenum error = GetFunctions().GetError();
-    if (error != GL_NO_ERROR) {
-      REXGPU_ERROR("GLES swizzle: param 0x{:X} value 0x{:X} error 0x{:X} swizzle 0x{:X}",
-                   uint32_t(kParameters[i]), uint32_t(component), uint32_t(error), host_swizzle);
-      return;
-    }
   }
 }
 

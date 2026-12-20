@@ -89,6 +89,16 @@ class GlesTextureCache final : public TextureCache {
   GLuint RequestSwapTexture(uint32_t& width_out, uint32_t& height_out,
                             xenos::TextureFormat& format_out);
 
+  // True if texture fetch constant 0 currently describes the given destination
+  // range (base address, dimensions and format) — used to decide whether a
+  // resolve copy can stay entirely on the GPU as the presented image.
+  bool IsSwapTextureRange(uint32_t address, uint32_t width, uint32_t height,
+                          xenos::TextureFormat format) const;
+  // Blits a GPU-resolved image (attached to source_fbo) into the swap texture
+  // and marks it up to date without a CPU readback/decode.
+  bool UpdateSwapTextureFromGpuResolved(uint32_t address, uint32_t width, uint32_t height,
+                                        xenos::TextureFormat format, GLuint source_fbo);
+
   // Applies a guest-to-host swizzle to the currently bound texture object.
   static void ApplySwizzle(GLenum target, uint32_t host_swizzle);
 
@@ -135,6 +145,7 @@ class GlesTextureCache final : public TextureCache {
   // R36S) added several milliseconds per frame.
   std::vector<uint8_t> decode_staging_;
   std::unordered_map<SamplerParameters, GLuint, SamplerParameters::Hasher> samplers_;
+  GLuint swap_blit_framebuffer_ = 0;
 };
 
 }  // namespace rex::graphics::gles

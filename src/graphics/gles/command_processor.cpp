@@ -514,7 +514,11 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   }
   texture_cache_->RequestTextures(used_texture_mask);
 
+  const bool check_gl_errors = getenv("GLES_CHECK_GL_ERRORS") != nullptr;
   auto check_gl = [&](const char* stage) {
+    if (!check_gl_errors) {
+      return;
+    }
     const GLenum error = GetFunctions().GetError();
     if (error != GL_NO_ERROR) {
       REXGPU_ERROR("GLES: GL error 0x{:X} after {}", uint32_t(error), stage);
@@ -980,6 +984,7 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   if (!pipeline_cache_->uses_texture_memory()) {
     const Shader::ConstantRegisterMap& constant_map_vertex =
         vertex_shader->constant_register_map();
+    vfetch_range_staging_.clear();
     for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
       uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
       uint32_t j;
@@ -992,13 +997,15 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
             !vfetch_constant.size) {
           continue;
         }
-        if (!shared_memory_->RequestRange(vfetch_constant.address << 2,
-                                          vfetch_constant.size << 2)) {
-          REXGPU_ERROR("GLES: failed to request vertex buffer at 0x{:08X} (size {})",
-                       vfetch_constant.address << 2, vfetch_constant.size << 2);
-          return false;
-        }
+        vfetch_range_staging_.emplace_back(vfetch_constant.address << 2,
+                                           vfetch_constant.size << 2);
       }
+    }
+    if (!vfetch_range_staging_.empty() &&
+        !shared_memory_->RequestRanges(vfetch_range_staging_.data(),
+                                       vfetch_range_staging_.size())) {
+      REXGPU_ERROR("GLES: failed to request vertex buffer ranges for a draw");
+      return false;
     }
   }
   shared_memory_->Bind();
@@ -2351,7 +2358,33 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
   xenos::TextureFormat swap_format = xenos::TextureFormat::k_8_8_8_8;
   GLuint swap_texture = 0;
   GLenum swap_target = GL_TEXTURE_2D_ARRAY;
-  if (texture_cache_) {
+  if (texture_cache_ && render_target_cache_ && render_target_cache_->has_gpu_resolved_image()) {
+    const uint32_t resolved_address = render_target_cache_->gpu_resolved_address();
+    const uint32_t resolved_width = render_target_cache_->gpu_resolved_width();
+    const uint32_t resolved_height = render_target_cache_->gpu_resolved_height();
+    const xenos::TextureFormat resolved_format = render_target_cache_->gpu_resolved_format();
+    if (texture_cache_->UpdateSwapTextureFromGpuResolved(
+            resolved_address, resolved_width, resolved_height, resolved_format,
+            render_target_cache_->gpu_resolved_framebuffer())) {
+      // RequestSwapTexture below finds the updated, already up-to-date texture
+      // and does not reload/decode it from guest memory.
+    } else if (render_target_cache_->gpu_resolved_texture()) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXGPU_WARN(
+            "GLES: GPU-resolved image does not match the swap fetch constant; presenting it "
+            "directly");
+      }
+      swap_texture = render_target_cache_->gpu_resolved_texture();
+      swap_target = GL_TEXTURE_2D;
+      swap_width = resolved_width;
+      swap_height = resolved_height;
+      swap_format = resolved_format;
+    }
+    render_target_cache_->ConsumeGpuResolvedImage();
+  }
+  if (!swap_texture && texture_cache_) {
     swap_texture = texture_cache_->RequestSwapTexture(swap_width, swap_height, swap_format);
   }
   const GLuint guest_output_width = swap_texture ? swap_width : frontbuffer_width;

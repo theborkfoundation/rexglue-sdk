@@ -105,6 +105,7 @@ class GlesCommandProcessor final : public CommandProcessor {
   std::unordered_map<uint32_t, VertexMemoryTexture> vfetch_memory_textures_;
   std::vector<uint32_t> memory_texture_staging_;
   std::vector<uint32_t> memory_uniform_staging_;
+  std::vector<std::pair<uint32_t, uint32_t>> vfetch_range_staging_;
   // Draw index within the current frame, for the GLES_ONLY_DRAW probe knob.
   uint32_t frame_draw_index_ = 0;
   // Binding 0 - system constants, 1 - vertex float constants, 2 - pixel float

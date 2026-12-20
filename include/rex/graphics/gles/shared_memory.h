@@ -67,6 +67,7 @@ class GlesSharedMemory final : public SharedMemory {
   uint32_t storage_buffer_count_log2_;
   bool gpu_copy_enabled_ = true;
   std::vector<GLuint> buffers_;
+  std::vector<GLuint> bound_buffers_;
 };
 
 }  // namespace rex::graphics::gles

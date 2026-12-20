@@ -483,6 +483,10 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
     shm_unlink(full_path.c_str());
     return kFileMappingHandleInvalid;
   }
+  // Unlink immediately: the open descriptor and all mappings keep the backing
+  // pages alive, but a SIGKILLed process can no longer leak a multi-gigabyte
+  // /dev/shm file (which fills the tmpfs and crashes the compositor over time).
+  shm_unlink(full_path.c_str());
   return static_cast<FileMappingHandle>(ret);
 #endif
 }

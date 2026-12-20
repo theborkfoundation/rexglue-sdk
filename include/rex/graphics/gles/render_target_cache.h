@@ -58,6 +58,17 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   uint32_t last_update_color_width() const { return last_update_color_width_; }
   uint32_t last_update_color_height() const { return last_update_color_height_; }
 
+  // GPU-side resolve fast path: the last resolve copy is kept as a linear GL
+  // texture in the same orientation/format as the decompressed swap texture.
+  bool has_gpu_resolved_image() const { return gpu_resolved_valid_; }
+  uint32_t gpu_resolved_address() const { return gpu_resolved_address_; }
+  uint32_t gpu_resolved_width() const { return gpu_resolved_width_; }
+  uint32_t gpu_resolved_height() const { return gpu_resolved_height_; }
+  xenos::TextureFormat gpu_resolved_format() const { return gpu_resolved_format_; }
+  GLuint gpu_resolved_texture() const { return gpu_resolve_texture_; }
+  GLuint gpu_resolved_framebuffer() const { return gpu_resolve_framebuffer_; }
+  void ConsumeGpuResolvedImage() { gpu_resolved_valid_ = false; }
+
  protected:
   uint32_t GetMaxRenderTargetWidth() const override { return max_width_; }
   uint32_t GetMaxRenderTargetHeight() const override { return max_height_; }
@@ -94,16 +105,26 @@ class GlesRenderTargetCache final : public RenderTargetCache {
 
   // Resolve helpers.
   bool ResolveCopy(const memory::Memory& memory, const draw_util::ResolveInfo& resolve_info,
-                   uint32_t& written_address_out, uint32_t& written_length_out);
+                   uint32_t& written_address_out, uint32_t& written_length_out,
+                   bool& gpu_resolved_out);
   bool ResolveClear(const draw_util::ResolveInfo& resolve_info);
   void ReadRenderTargetPixels(GlesRenderTarget& render_target, uint32_t guest_x, uint32_t guest_y,
                               uint32_t width, uint32_t height, uint8_t* dest, uint32_t dest_stride);
+
+  bool EnsureGpuResolveResources(uint32_t width, uint32_t height);
+  bool RenderGpuResolveCopy(GLuint source_texture, uint32_t source_width, uint32_t source_height,
+                            uint32_t width, uint32_t height, bool swap_rb);
 
   const memory::Memory& memory_;
   uint32_t max_width_ = 0;
   uint32_t max_height_ = 0;
 
   GLuint draw_framebuffer_ = 0;
+  // Cached attachments of draw_framebuffer_ so repeated draws using the same
+  // render targets skip glFramebufferTexture2D/glCheckFramebufferStatus.
+  GLuint bound_color_texture_ = 0;
+  GLuint bound_depth_texture_ = 0;
+  bool draw_framebuffer_valid_ = false;
   uint32_t draw_width_ = 0;
   uint32_t draw_height_ = 0;
   GLuint last_update_color_texture_ = 0;
@@ -115,6 +136,24 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   std::vector<uint8_t> resolve_row_;
   std::vector<ResolveCopyDumpRectangle> resolve_rectangles_;
   std::vector<Transfer> clear_transfers_[2];
+
+  // GPU-side resolve copy resources.
+  GLuint gpu_resolve_program_ = 0;
+  GLuint gpu_resolve_vao_ = 0;
+  GLuint gpu_resolve_texture_ = 0;
+  GLuint gpu_resolve_framebuffer_ = 0;
+  GLint gpu_resolve_u_src_ = -1;
+  GLint gpu_resolve_u_src_size_ = -1;
+  GLint gpu_resolve_u_swap_rb_ = -1;
+  uint32_t gpu_resolve_texture_width_ = 0;
+  uint32_t gpu_resolve_texture_height_ = 0;
+  bool gpu_resolve_available_ = true;
+  bool gpu_resolve_logged_ = false;
+  bool gpu_resolved_valid_ = false;
+  uint32_t gpu_resolved_address_ = 0;
+  uint32_t gpu_resolved_width_ = 0;
+  uint32_t gpu_resolved_height_ = 0;
+  xenos::TextureFormat gpu_resolved_format_ = xenos::TextureFormat::k_8_8_8_8;
 };
 
 }  // namespace rex::graphics::gles

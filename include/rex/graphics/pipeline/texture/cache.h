@@ -521,6 +521,9 @@ class TextureCache {
     return load_shader_info_[load_shader_index];
   }
   bool LoadTextureData(Texture& texture);
+  // Marks a texture as up to date with content produced on the GPU (rather than
+  // decoded from guest memory) and registers its memory watches.
+  void MakeTextureUpToDateAndWatch(Texture& texture);
   // Writes the texture data (for base, mips or both - but not neither) from the
   // shared memory or the scaled resolve memory. The shared memory management is
   // done outside this function, the implementation just needs to load the data

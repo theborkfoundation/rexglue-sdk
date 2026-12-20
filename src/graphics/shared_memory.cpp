@@ -351,6 +351,57 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   }
 
   // Some texture or buffer is empty, for example - safe to draw in this case.
+  // Fast path: if every page of every requested range is already valid, no
+  // upload is needed. Avoids per-draw vector allocation, sorting and locking
+  // churn for repeated UI draws using unchanged vertex buffers.
+  bool any_nonempty = false;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t start = ranges[i].first;
+    const uint32_t length = ranges[i].second;
+    if (!length) {
+      continue;
+    }
+    any_nonempty = true;
+    if (start > kBufferSize || (kBufferSize - start) < length) {
+      return false;
+    }
+  }
+  if (!any_nonempty) {
+    return true;
+  }
+  bool all_pages_valid = true;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    for (size_t r = 0; r < count && all_pages_valid; ++r) {
+      const uint32_t start = ranges[r].first;
+      const uint32_t length = ranges[r].second;
+      if (!length) {
+        continue;
+      }
+      const uint32_t page_first = start >> page_size_log2_;
+      const uint32_t page_last = (start + length - 1) >> page_size_log2_;
+      const uint32_t block_first = page_first >> 6;
+      const uint32_t block_last = page_last >> 6;
+      for (uint32_t block = block_first; block <= block_last; ++block) {
+        uint64_t mask = ~uint64_t(0);
+        if (block == block_first) {
+          mask &= ~((uint64_t(1) << (page_first & 63)) - 1);
+        }
+        if (block == block_last && (page_last & 63) != 63) {
+          mask &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+        }
+        if ((system_page_flags_valid_[block] & mask) != mask) {
+          all_pages_valid = false;
+          break;
+        }
+      }
+    }
+  }
+  if (all_pages_valid) {
+    upload_ranges_.clear();
+    return true;
+  }
+
   std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
   merged_ranges.reserve(count);
   for (size_t i = 0; i < count; ++i) {
@@ -358,9 +409,6 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     uint32_t length = ranges[i].second;
     if (!length) {
       continue;
-    }
-    if (start > kBufferSize || (kBufferSize - start) < length) {
-      return false;
     }
     merged_ranges.emplace_back(start, length);
   }

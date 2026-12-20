@@ -880,6 +880,10 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   return texture;
 }
 
+void TextureCache::MakeTextureUpToDateAndWatch(Texture& texture) {
+  texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+}
+
 bool TextureCache::LoadTextureData(Texture& texture) {
   PendingTextureLoad pending_load;
   PendingSharedMemoryRange pending_ranges[2];
