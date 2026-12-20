@@ -163,6 +163,13 @@ bool GlesShader::GlesTranslation::EnsureShaderObject() {
   // UBO layouts in the guest constant blocks are not std140-compatible; use
   // flattened plain uniforms and set them by name.
   options.emit_uniform_buffer_as_plain_uniforms = true;
+  // Relax NaN propagation when generating GLSL: without this SPIRV-Cross wraps
+  // almost every FMin/FMax/ordered comparison in isnan ternaries and mixes,
+  // bloating the shader and adding branches. The game does not rely on NaN
+  // behaviour; GLES_RELAX_NAN=0 restores the conservative expansion.
+  const char* relax_nan_env = getenv("GLES_RELAX_NAN");
+  options.relax_nan_checks =
+      !(relax_nan_env && relax_nan_env[0] == '0' && relax_nan_env[1] == '\0');
   compiler.set_common_options(options);
 
   compiler.build_combined_image_samplers();

@@ -186,6 +186,15 @@ RenderTargetCache::RenderTarget* GlesRenderTargetCache::CreateRenderTarget(Rende
     }
     return nullptr;
   }
+  if (getenv("GLES_LOG_RENDER_TARGETS")) {
+    static uint64_t logged_targets = 0;
+    const uint64_t target_bit = uint64_t(1) << (key.resource_format & 63);
+    if (!(logged_targets & target_bit)) {
+      logged_targets |= target_bit;
+      REXGPU_INFO("GLES render target: {} ({}x{}, internal 0x{:X}, {}x MSAA)", key.GetDebugName(),
+                  width, height, uint32_t(internal_format), uint32_t(key.msaa_samples) + 1);
+    }
+  }
 
   GlesRenderTarget* render_target =
       new GlesRenderTarget(key, width, height, key.is_depth, internal_format, attachment);
@@ -676,7 +685,8 @@ bool GlesRenderTargetCache::ResolveCopy(const memory::Memory& memory,
   // can stay entirely on the GPU. The frame is copied from the render target
   // into a linear RGBA texture (matching the CPU-decoded swap texture layout
   // and channel order), avoiding glReadPixels and the per-frame decode/upload.
-  if (!getenv("GLES_NO_GPU_RESOLVE") && !resolve_info.IsCopyingDepth() &&
+  const bool gpu_resolve_eligible =
+      !getenv("GLES_NO_GPU_RESOLVE") && !resolve_info.IsCopyingDepth() &&
       resolve_info.copy_dest_info.copy_dest_format == xenos::ColorFormat::k_8_8_8_8 &&
       resolve_info.copy_dest_info.copy_dest_endian == xenos::Endian128::kNone &&
       draw_resolution_scale_x() == 1 && draw_resolution_scale_y() == 1 &&
@@ -684,7 +694,26 @@ bool GlesRenderTargetCache::ResolveCopy(const memory::Memory& memory,
       dest_pitch == copy_width && resolve_info.copy_dest_base == resolve_info.copy_dest_extent_start &&
       dump_row_length * kTileWidth == copy_width && dump_rows * kTileHeight == copy_height &&
       dump_width == copy_width && dump_height == copy_height &&
-      resolve_rectangles_.size() == 1) {
+      resolve_rectangles_.size() == 1;
+  if (!gpu_resolve_eligible && getenv("GLES_LOG_RESOLVES")) {
+    static uint32_t fallback_shape_logs = 0;
+    if (fallback_shape_logs < 24) {
+      ++fallback_shape_logs;
+      REXGPU_INFO(
+          "GLES resolve copy uses CPU path: depth={} fmt={} endian={} swap={} scale={}x{} "
+          "dump={}x{} ({}x{} tiles) copy={}x{} src_origin={},{} dest_origin={},{} "
+          "dest_pitch={} base=0x{:08X} extent=0x{:08X}+0x{:X} rects={}",
+          int(resolve_info.IsCopyingDepth()), int(resolve_info.copy_dest_info.copy_dest_format),
+          int(resolve_info.copy_dest_info.copy_dest_endian),
+          int(resolve_info.copy_dest_info.copy_dest_swap), draw_resolution_scale_x(),
+          draw_resolution_scale_y(), dump_width, dump_height, dump_row_length, dump_rows,
+          copy_width, copy_height, source_origin_x, source_origin_y, dest_origin_x,
+          dest_origin_y, dest_pitch, resolve_info.copy_dest_base,
+          resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+          uint32_t(resolve_rectangles_.size()));
+    }
+  }
+  if (gpu_resolve_eligible) {
     const ResolveCopyDumpRectangle& rectangle = resolve_rectangles_[0];
     auto* render_target = static_cast<GlesRenderTarget*>(rectangle.render_target);
     if (render_target && !render_target->is_depth &&

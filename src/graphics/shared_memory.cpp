@@ -10,6 +10,8 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -18,6 +20,7 @@
 #include <rex/bit.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
 
@@ -35,6 +38,33 @@ void SharedMemory::InitializeCommon() {
   num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
   system_page_flags_valid_.assign(num_system_page_flags_, 0);
   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
+
+  // Coarser write-watch unwatching: every write to a watched page costs a
+  // signal, a lock and an mprotect; on slow CPUs (R36S Cortex-A35) a dynamic
+  // texture rewritten each frame is otherwise faulted block by block. Expand
+  // the unwatched range to an aligned power-of-two block (up to 4 MB, the
+  // limit applied by PhysicalHeap::TriggerCallbacks), stopping at GPU-written
+  // pages. 64 pages = the historical 256 KB block at 4 KB pages.
+  const uint32_t max_block_pages = std::max<uint32_t>(64, (4u << 20) >> page_size_log2_);
+  watch_unwatch_block_pages_ = std::min<uint32_t>(64, max_block_pages);
+  if (const char* block_kb_env = getenv("GLES_WRITE_WATCH_BLOCK_KB")) {
+    const long block_kb = atol(block_kb_env);
+    if (block_kb > 0) {
+      const uint64_t block_bytes = static_cast<uint64_t>(block_kb) << 10;
+      const uint64_t block_pages =
+          (block_bytes + ((uint64_t(1) << page_size_log2_) - 1)) >> page_size_log2_;
+      uint32_t rounded_pages = 64;
+      while (rounded_pages < block_pages && rounded_pages < max_block_pages) {
+        rounded_pages <<= 1;
+      }
+      watch_unwatch_block_pages_ = std::min(rounded_pages, max_block_pages);
+    }
+  }
+  if (watch_unwatch_block_pages_ != 64) {
+    REXGPU_INFO("shared memory: write-watch unwatch block is {} KB ({} pages)",
+                (watch_unwatch_block_pages_ << page_size_log2_) >> 10,
+                watch_unwatch_block_pages_);
+  }
 
   memory_invalidation_callback_handle_ =
       memory_.RegisterPhysicalMemoryInvalidationCallback(MemoryInvalidationCallbackThunk, this);
@@ -550,25 +580,81 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
 
   auto global_lock = global_critical_region_.Acquire();
 
+  static const bool write_watch_diag = [] {
+    const char* v = getenv("GLES_LOG_WRITE_WATCH");
+    return v && v[0] && !(v[0] == '0' && v[1] == '\0');
+  }();
+  const uint32_t diag_requested_pages = page_last - page_first + 1;
   if (!exact_range) {
-    // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
-    // invalidated - if no GPU-written data nearby that was not intended to be
-    // invalidated since it's not in sync with CPU memory and can't be
-    // reuploaded. It's a lot cheaper to upload some excess data than to catch
-    // access violations - with 4 KB callbacks, 58410824 (being a
-    // software-rendered game) runs at 4 FPS on Intel Core i7-3770, with 64 KB,
-    // the CPU game code takes 3 ms to run per frame, but with 256 KB, it's
-    // 0.7 ms.
-    if (page_first & 63) {
-      uint64_t gpu_written_start = system_page_flags_valid_and_gpu_written_[block_first];
-      gpu_written_start &= (uint64_t(1) << (page_first & 63)) - 1;
-      page_first = (page_first & ~uint32_t(63)) + (64 - rex::lzcnt(gpu_written_start));
+    // Check if a wider aligned block can be invalidated - if there is no
+    // GPU-written data nearby that was not intended to be invalidated since
+    // it's not in sync with CPU memory and can't be reuploaded. It's a lot
+    // cheaper to upload some excess data than to catch access violations -
+    // with 4 KB callbacks, 58410824 (being a software-rendered game) runs at
+    // 4 FPS on Intel Core i7-3770, with 64 KB, the CPU game code takes 3 ms to
+    // run per frame, but with 256 KB, it's 0.7 ms. The block size is
+    // configurable up to 4 MB via GLES_WRITE_WATCH_BLOCK_KB.
+    const uint32_t unwatch_block_pages = watch_unwatch_block_pages_;
+    const uint32_t aligned_first = page_first & ~(unwatch_block_pages - 1);
+    if (page_first > aligned_first) {
+      uint32_t scan_block = block_first;
+      while (true) {
+        uint64_t gpu_written = system_page_flags_valid_and_gpu_written_[scan_block];
+        if (scan_block == block_first) {
+          gpu_written &= (uint64_t(1) << (page_first & 63)) - 1;
+        }
+        if (gpu_written) {
+          page_first = (scan_block << 6) + (64 - rex::lzcnt(gpu_written));
+          break;
+        }
+        if (scan_block == (aligned_first >> 6)) {
+          page_first = aligned_first;
+          break;
+        }
+        --scan_block;
+      }
     }
-    if ((page_last & 63) != 63) {
-      uint64_t gpu_written_end = system_page_flags_valid_and_gpu_written_[block_last];
-      gpu_written_end &= ~((uint64_t(1) << ((page_last & 63) + 1)) - 1);
-      page_last =
-          (page_last & ~uint32_t(63)) + (std::max(rex::tzcnt(gpu_written_end), uint8_t(1)) - 1);
+    const uint32_t aligned_last =
+        (page_last & ~(unwatch_block_pages - 1)) + (unwatch_block_pages - 1);
+    if (page_last < aligned_last) {
+      const uint32_t page_last_before_expansion = page_last;
+      uint32_t scan_block = block_last;
+      const uint32_t end_block = aligned_last >> 6;
+      while (true) {
+        uint64_t gpu_written = system_page_flags_valid_and_gpu_written_[scan_block];
+        if (scan_block == block_last) {
+          if ((page_last_before_expansion & 63) == 63) {
+            gpu_written = 0;
+          } else {
+            gpu_written &= ~((uint64_t(1) << ((page_last_before_expansion & 63) + 1)) - 1);
+          }
+        }
+        if (gpu_written) {
+          page_last = (scan_block << 6) + rex::tzcnt(gpu_written) - 1;
+          break;
+        }
+        if (scan_block == end_block) {
+          page_last = aligned_last;
+          break;
+        }
+        ++scan_block;
+      }
+    }
+    block_first = page_first >> 6;
+    block_last = page_last >> 6;
+  }
+
+  if (write_watch_diag && !exact_range) {
+    static std::atomic<uint64_t> fault_count{0};
+    const uint64_t fault_index = fault_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (fault_index <= 80 || (fault_index % 500) == 0) {
+      fprintf(stderr,
+              "GLES write-watch fault #%llu phys=0x%08X req_len=%u req_pages=%u "
+              "expanded=0x%08X..0x%08X expanded_pages=%u\n",
+              static_cast<unsigned long long>(fault_index), physical_address_start, length,
+              diag_requested_pages, page_first << page_size_log2_,
+              ((page_last + 1) << page_size_log2_) - 1, page_last - page_first + 1);
+      fflush(stderr);
     }
   }
 

@@ -91,6 +91,12 @@ class TextureCache {
 
   static uint32_t GuestToHostSwizzle(uint32_t guest_swizzle, uint32_t host_format_swizzle);
 
+  // Whether a memory watch has marked at least one texture outdated (cleared by
+  // RequestTextures). Used to flush a pending GLES draw batch before textures
+  // are reloaded.
+  bool HasPendingOutdatedTextures() const {
+    return texture_became_outdated_.load(std::memory_order_acquire);
+  }
   void TextureFetchConstantWritten(uint32_t index) { TextureFetchConstantsWritten(index, index); }
   void TextureFetchConstantsWritten(uint32_t first_index, uint32_t last_index) {
     if (first_index > last_index) {
@@ -515,6 +521,8 @@ class TextureCache {
   // create the texture - if it's nullptr, occasionally a recreation attempt
   // should be made.
   Texture* FindOrCreateTexture(TextureKey key);
+  // Returns whether a texture with the key is already in the cache.
+  bool HasTexture(TextureKey key) const { return textures_.find(key) != textures_.end(); }
 
   static const LoadShaderInfo& GetLoadShaderInfo(LoadShaderIndex load_shader_index) {
     assert_true(load_shader_index < kLoadShaderCount);

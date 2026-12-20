@@ -20,6 +20,7 @@
 #include <rex/graphics/primitive_processor.h>
 #include <rex/graphics/util/draw.h>
 
+#include "constants.h"
 #include "gl.h"
 
 namespace rex::graphics::gles {
@@ -81,7 +82,8 @@ class GlesCommandProcessor final : public CommandProcessor {
   };
   bool BindVertexMemoryTextures(const GlesProgram& program, uint32_t index_guest_base,
                                 uint32_t index_bytes);
-  void UploadMemoryUniform(GLint location, const void* data, uint32_t dword_count);
+  void UploadMemoryUniform(GLuint program, GLint location, const void* data,
+                           uint32_t dword_count);
   GLuint UploadUintTexture(VertexMemoryTexture& destination, const void* data,
                            uint32_t dword_count, bool always_upload = false);
 
@@ -104,13 +106,126 @@ class GlesCommandProcessor final : public CommandProcessor {
   VertexMemoryTexture index_memory_texture_;
   std::unordered_map<uint32_t, VertexMemoryTexture> vfetch_memory_textures_;
   std::vector<uint32_t> memory_texture_staging_;
-  std::vector<uint32_t> memory_uniform_staging_;
   std::vector<std::pair<uint32_t, uint32_t>> vfetch_range_staging_;
   // Draw index within the current frame, for the GLES_ONLY_DRAW probe knob.
   uint32_t frame_draw_index_ = 0;
+
+  void FlushDrawBatch();
+  struct DrawBatch {
+    bool active = false;
+    GLuint program = 0;
+    const GlesShader* vertex_shader = nullptr;
+    const GlesShader* pixel_shader = nullptr;
+    uint64_t vertex_modification = 0;
+    uint64_t pixel_modification = 0;
+    uint32_t interpolator_mask = 0;
+    uint32_t ps_param_gen_pos = 0;
+    uint32_t used_texture_mask = 0;
+    PrimitiveProcessor::ProcessingResult processing_result = {};
+    uint32_t vertex_stride_words = 0;
+    uint32_t vertex_fetch_constant = 0;
+    GLint memory_uniform_location = -1;
+    uint32_t vertex_index_max = 0;
+    uint32_t quad_count = 0;
+    uint32_t vertex_count = 0;
+    std::vector<uint32_t> vertex_data;
+    GLint viewport[4] = {};
+    GLfloat depth_range[2] = {};
+    GLint scissor_box[4] = {};
+    uint32_t draw_width = 0;
+    uint32_t draw_height = 0;
+    uint32_t depth_control_bits = 0;
+    uint32_t color_mask = 0;
+    SpirvShaderTranslator::SystemConstants system_constants = {};
+    uint32_t bool_loop_constants[8 + 32] = {};
+    uint32_t fetch_constants[32 * 6] = {};
+    std::vector<uint32_t> float_constants_bits[2];
+    std::vector<uint32_t> raw_registers;
+  };
+  DrawBatch draw_batch_;
+  bool batching_enabled_ = false;
+
+  // Per-frame GL state mirror used to skip redundant state-setting calls.
+  struct GlStateCache {
+    bool valid = false;
+    GLuint program = 0;
+    bool program_valid = false;
+    GLint viewport[4] = {};
+    bool viewport_valid = false;
+    GLfloat depth_range[2] = {};
+    bool depth_range_valid = false;
+    bool scissor_enabled = false;
+    bool scissor_enabled_valid = false;
+    GLint scissor_box[4] = {};
+    bool scissor_box_valid = false;
+    bool depth_test = false;
+    bool depth_test_valid = false;
+    GLenum depth_func = 0;
+    bool depth_func_valid = false;
+    GLboolean depth_mask = GL_FALSE;
+    bool depth_mask_valid = false;
+    bool stencil_test = false;
+    bool stencil_test_valid = false;
+    bool cull_face = false;
+    bool cull_face_valid = false;
+    GLenum cull_mode = 0;
+    bool cull_mode_valid = false;
+    GLenum front_face = 0;
+    bool front_face_valid = false;
+    GLboolean color_mask[4] = {};
+    bool color_mask_valid = false;
+    bool blend = false;
+    bool blend_valid = false;
+    GLenum blend_src_rgb = 0, blend_dst_rgb = 0, blend_src_alpha = 0, blend_dst_alpha = 0;
+    bool blend_func_valid = false;
+    GLenum blend_eq_rgb = 0, blend_eq_alpha = 0;
+    bool blend_eq_valid = false;
+    GLfloat blend_color[4] = {};
+    bool blend_color_valid = false;
+    bool polygon_offset = false;
+    bool polygon_offset_valid = false;
+    GLfloat poly_offset_factor = 0.0f, poly_offset_units = 0.0f;
+    bool poly_offset_values_valid = false;
+    struct TextureUnitCache {
+      bool valid = false;
+      GLenum target = 0;
+      GLuint texture = 0;
+      bool swizzle_valid = false;
+      uint32_t swizzle = 0;
+      bool sampler_valid = false;
+      GLuint sampler = 0;
+    };
+    TextureUnitCache texture_units[4];
+    void Invalidate() { *this = GlStateCache{}; }
+  } gl_state_;
   // Binding 0 - system constants, 1 - vertex float constants, 2 - pixel float
   // constants, 3 - bool and loop constants, 4 - fetch constants.
   SpirvShaderTranslator::SystemConstants system_constants_ = {};
+
+  // Uniform value cache per linked program: uniform values live in the program
+  // object, so an unchanged value does not need to be uploaded again when the
+  // same program is used (even after switching to another program and back).
+  // UI frames issue 400-500 draws with identical constant groups; skipping the
+  // driver-side uniform updates cuts the per-draw state cost on the R36S.
+  struct ProgramUniformCache {
+    struct Stage {
+      SpirvShaderTranslator::SystemConstants system = {};
+      bool system_field_valid[kSystemConstantUniformCount] = {};
+      uint32_t bool_constants[8] = {};
+      bool bool_constants_valid = false;
+      uint32_t loop_constants[32] = {};
+      bool loop_constants_valid = false;
+      uint32_t fetch_constants[48 * 4] = {};
+      bool fetch_constants_valid = false;
+      std::vector<float> float_constants;
+      bool float_constants_valid = false;
+    };
+    Stage stages[2];
+    std::unordered_map<int32_t, int32_t> int_uniforms;
+    std::unordered_map<int32_t, std::vector<uint32_t>> memory_uniforms;
+  };
+  std::unordered_map<GLuint, ProgramUniformCache> program_uniform_cache_;
+  bool uniform_cache_enabled_ = true;
 };
 
 }  // namespace rex::graphics::gles

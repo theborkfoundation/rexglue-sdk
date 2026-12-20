@@ -149,6 +149,9 @@ class SharedMemory {
   uint32_t page_size_log2_;
 
   bool EnsureHostGpuMemoryAllocated(uint32_t start, uint32_t length);
+  // Power-of-two host-page count to unprotect and invalidate around a write
+  // fault (GLES_WRITE_WATCH_BLOCK_KB, clamped to 64 pages..4 MB; default 64).
+  uint32_t watch_unwatch_block_pages_ = 64;
   uint32_t host_gpu_memory_sparse_granularity_log2_ = UINT32_MAX;
   std::vector<uint64_t> host_gpu_memory_sparse_allocated_;
   uint32_t host_gpu_memory_sparse_allocations_ = 0;

@@ -94,6 +94,13 @@ class GlesTextureCache final : public TextureCache {
   // resolve copy can stay entirely on the GPU as the presented image.
   bool IsSwapTextureRange(uint32_t address, uint32_t width, uint32_t height,
                           xenos::TextureFormat format) const;
+  // True if a texture cache entry for the swap fetch constant already exists.
+  bool HasSwapTextureEntry(uint32_t address, uint32_t width, uint32_t height,
+                           xenos::TextureFormat format) const;
+  // Remembers the current GPU-resolved swap image so the swap texture cache
+  // entry can be materialised lazily if a guest draw samples it.
+  void SetPendingGpuResolvedSwapSource(uint32_t address, uint32_t width, uint32_t height,
+                                       xenos::TextureFormat format, GLuint source_fbo);
   // Blits a GPU-resolved image (attached to source_fbo) into the swap texture
   // and marks it up to date without a CPU readback/decode.
   bool UpdateSwapTextureFromGpuResolved(uint32_t address, uint32_t width, uint32_t height,
@@ -136,10 +143,25 @@ class GlesTextureCache final : public TextureCache {
                    uint32_t level_base, bool packed, std::vector<uint8_t>& data_out,
                    uint32_t& width_out, uint32_t& height_out, uint32_t& depth_out);
 
+  struct GpuResolvedSwapSource {
+    GLuint source_fbo = 0;
+    uint32_t address = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
+    bool valid = false;
+  };
+  bool MaterializeGpuResolvedTexture(GlesTexture& texture,
+                                     const GpuResolvedSwapSource& source);
+
   memory::Memory& memory_;
+  GpuResolvedSwapSource pending_gpu_resolved_;
   uint32_t max_texture_width_ = 0;
   uint32_t max_texture_height_ = 0;
   uint32_t max_texture_depth_ = 0;
+  // Optional quality degradation: cap large decoded RGBA8 textures to this
+  // maximum dimension (power-of-two nearest downsample; 0 = full resolution).
+  uint32_t max_decoded_texture_size_ = 0;
   // Reused across uploads: allocating a multi-megabyte vector for every
   // texture load (the 1280x720 background is reloaded every frame on the
   // R36S) added several milliseconds per frame.

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <set>
 
 #include <rex/graphics/flags.h>
@@ -204,6 +205,96 @@ struct ScopedDrawTimer : ScopedAccumulator {
   ScopedDrawTimer() : ScopedAccumulator{&g_draw_seconds_accumulated} { ++g_draw_calls_accumulated; }
 };
 
+// Optional per-frame draw summary (GLES_LOG_FRAME_DRAWS=1), logged at swap.
+struct FrameDrawStats {
+  uint64_t draws = 0;
+  uint64_t gl_draws = 0;
+  uint64_t indexed = 0;
+  uint64_t vertices = 0;
+  std::map<GLuint, uint32_t> programs;
+  std::map<uint32_t, uint32_t> primitives;
+  std::map<uint32_t, uint32_t> vertex_counts;
+};
+FrameDrawStats g_frame_draw_stats;
+
+bool DebugKnobsEnabled() {
+  static const bool enabled =
+      getenv("GLES_DEBUG_QUAD") || getenv("GLES_DEBUG_TEXTURE") || getenv("GLES_DEBUG_TEXPS") ||
+      getenv("GLES_DEBUG_BBOX") || getenv("GLES_DEBUG_READ") || getenv("GLES_DEBUG_SWAP_READ") ||
+      getenv("GLES_DEBUG_VS") || getenv("GLES_DEBUG_VS_PS") || getenv("GLES_DEBUG_INTERPS") ||
+      getenv("GLES_FORCE_PS_OUTPUT") || getenv("GLES_FORCE_TEX_UNIT0") ||
+      getenv("GLES_SAMPLE_QUAD") || getenv("GLES_SAMPLE_GUEST") || getenv("GLES_SAMPLE_SAMPLER") ||
+      getenv("GLES_SAMPLE_GRAD") || getenv("GLES_SAMPLE_VS_SAMPLER") ||
+      getenv("GLES_SAMPLE_VS_INT_SAMPLER") || getenv("GLES_SAMPLE_GUEST_FS") ||
+      getenv("GLES_GUEST_ALL") || getenv("GLES_WHITE_ALL") || getenv("GLES_DOUBLE_DRAW") ||
+      getenv("GLES_LOG_BINDINGS") || getenv("GLES_ONLY_WHITE_UNIT0") || getenv("GLES_ONLY_DRAW") ||
+      getenv("GLES_ONLY_PROGRAM") || getenv("GLES_FORCE_INDEXED") ||
+      getenv("GLES_CLEAR_BEFORE_DRAW") || getenv("GLES_LOG_UNIFORMS") ||
+      getenv("GLES_LOG_DRAWS") || getenv("GLES_SKIP_2E37");
+  return enabled;
+}
+
+constexpr uint32_t kBatchStateRegisterIndices[] = {
+    XE_GPU_REG_RB_SURFACE_INFO, XE_GPU_REG_RB_COLOR_INFO, XE_GPU_REG_RB_DEPTH_INFO,
+    XE_GPU_REG_RB_COLOR1_INFO, XE_GPU_REG_RB_COLOR2_INFO, XE_GPU_REG_RB_COLOR3_INFO,
+    XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL, XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR,
+    XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL, XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR,
+    XE_GPU_REG_VGT_MAX_VTX_INDX, XE_GPU_REG_VGT_MIN_VTX_INDX, XE_GPU_REG_VGT_INDX_OFFSET,
+    XE_GPU_REG_VGT_DMA_SIZE, XE_GPU_REG_VGT_DRAW_INITIATOR, XE_GPU_REG_RB_COLOR_MASK,
+    XE_GPU_REG_RB_STENCILREFMASK_BF, XE_GPU_REG_RB_STENCILREFMASK, XE_GPU_REG_SQ_PROGRAM_CNTL,
+    XE_GPU_REG_SQ_CONTEXT_MISC, XE_GPU_REG_RB_DEPTHCONTROL, XE_GPU_REG_RB_BLENDCONTROL0,
+    XE_GPU_REG_RB_COLORCONTROL, XE_GPU_REG_PA_CL_CLIP_CNTL, XE_GPU_REG_PA_SU_SC_MODE_CNTL,
+    XE_GPU_REG_PA_CL_VTE_CNTL, XE_GPU_REG_RB_MODECONTROL, XE_GPU_REG_RB_BLEND_RED,
+    XE_GPU_REG_RB_BLEND_GREEN, XE_GPU_REG_RB_BLEND_BLUE, XE_GPU_REG_RB_BLEND_ALPHA,
+    XE_GPU_REG_RB_ALPHA_REF, XE_GPU_REG_PA_CL_VPORT_XSCALE, XE_GPU_REG_PA_CL_VPORT_XOFFSET,
+    XE_GPU_REG_PA_CL_VPORT_YSCALE, XE_GPU_REG_PA_CL_VPORT_YOFFSET,
+    XE_GPU_REG_PA_CL_VPORT_ZSCALE, XE_GPU_REG_PA_CL_VPORT_ZOFFSET,
+    XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE, XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET,
+    XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_SCALE, XE_GPU_REG_PA_SU_POLY_OFFSET_BACK_OFFSET,
+    XE_GPU_REG_PA_SU_POINT_SIZE, XE_GPU_REG_PA_SU_POINT_MINMAX, XE_GPU_REG_PA_SU_LINE_CNTL,
+    XE_GPU_REG_PA_SC_AA_CONFIG,
+};
+
+void CaptureBatchRegisters(const RegisterFile& regs, std::vector<uint32_t>& out) {
+  out.resize(rex::countof(kBatchStateRegisterIndices));
+  for (size_t i = 0; i < out.size(); ++i) {
+    out[i] = regs[kBatchStateRegisterIndices[i]];
+  }
+}
+
+void CaptureBatchFloatConstants(const RegisterFile& regs,
+                                const Shader::ConstantRegisterMap& map, uint32_t base_reg,
+                                std::vector<uint32_t>& out) {
+  out.clear();
+  for (uint32_t i = 0; i < 4; ++i) {
+    uint64_t bitmap = map.float_bitmap[i];
+    uint32_t index;
+    while (rex::bit_scan_forward(bitmap, &index)) {
+      bitmap &= ~(uint64_t(1) << index);
+      const uint32_t reg = base_reg + (i << 8) + (index << 2);
+      out.push_back(regs[reg]);
+      out.push_back(regs[reg + 1]);
+      out.push_back(regs[reg + 2]);
+      out.push_back(regs[reg + 3]);
+    }
+  }
+}
+
+void CaptureBatchFetchConstants(const RegisterFile& regs, const GlesShader& vertex_shader,
+                                uint32_t out[32 * 6]) {
+  std::memcpy(out, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], sizeof(uint32_t) * 32 * 6);
+  // The address (and the remaining size) of a vertex fetch constant differ per
+  // draw; the shader only depends on the endianness bits and on the offset of
+  // each vertex relative to the base, so mask them for batch comparison.
+  for (const auto& binding : vertex_shader.vertex_bindings()) {
+    const uint32_t word = binding.fetch_constant * 2;
+    if (word + 1 < 32 * 6) {
+      out[word] &= 0x3u;
+      out[word + 1] &= 0x3u;
+    }
+  }
+}
+
 }  // namespace
 
 GlesCommandProcessor::GlesCommandProcessor(GraphicsSystem* graphics_system,
@@ -300,12 +391,20 @@ bool GlesCommandProcessor::SetupContext() {
   GetFunctions().Disable(GL_CULL_FACE);
   GetFunctions().Disable(GL_BLEND);
   GetFunctions().Disable(GL_DITHER);
+  gl_state_.Invalidate();
+  program_uniform_cache_.clear();
+  uniform_cache_enabled_ = getenv("GLES_DISABLE_UNIFORM_CACHE") == nullptr;
+  batching_enabled_ = getenv("GLES_NO_DRAW_BATCHING") == nullptr && !DebugKnobsEnabled();
+  draw_batch_ = DrawBatch{};
 
   REXGPU_INFO("GLES: command processor context ready");
   return true;
 }
 
 void GlesCommandProcessor::ShutdownContext() {
+  gl_state_.Invalidate();
+  program_uniform_cache_.clear();
+  draw_batch_ = DrawBatch{};
   ShutdownGlesStatsOverlay();
   primitive_processor_.reset();
   texture_cache_.reset();
@@ -338,6 +437,22 @@ void GlesCommandProcessor::ShutdownContext() {
     GetFunctions().DeleteTextures(1, &dummy_memory_texture_.texture);
     dummy_memory_texture_ = {};
   }
+}
+
+void GlesCommandProcessor::FlushDrawBatch() {
+  if (!draw_batch_.active) {
+    return;
+  }
+  UploadMemoryUniform(draw_batch_.program, draw_batch_.memory_uniform_location,
+                      draw_batch_.vertex_data.data(), uint32_t(draw_batch_.vertex_data.size()));
+  PrimitiveProcessor::ProcessingResult batch_result = draw_batch_.processing_result;
+  batch_result.host_primitive_type = xenos::PrimitiveType::kTriangleList;
+  batch_result.host_draw_vertex_count = draw_batch_.vertex_count;
+  DrawPrimitives(batch_result);
+  draw_batch_.active = false;
+  draw_batch_.quad_count = 0;
+  draw_batch_.vertex_count = 0;
+  draw_batch_.vertex_data.clear();
 }
 
 Shader* GlesCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
@@ -496,6 +611,17 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
                          normalized_depth_control)
                    : SpirvShaderTranslator::Modification(0);
 
+  // A batch is bound to one shader pair / translation variant; flush it before
+  // translating or linking a different variant so batch GL state stays intact.
+  if (draw_batch_.active &&
+      (draw_batch_.vertex_shader != vertex_shader || draw_batch_.pixel_shader != pixel_shader ||
+       draw_batch_.vertex_modification != vertex_shader_modification.value ||
+       draw_batch_.pixel_modification != pixel_shader_modification.value ||
+       draw_batch_.interpolator_mask != interpolator_mask ||
+       draw_batch_.ps_param_gen_pos != ps_param_gen_pos)) {
+    FlushDrawBatch();
+  }
+
   auto* vertex_shader_translation = static_cast<GlesShader::GlesTranslation*>(
       vertex_shader->GetOrCreateTranslation(vertex_shader_modification.value));
   auto* pixel_shader_translation =
@@ -512,7 +638,176 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   if (pixel_shader) {
     used_texture_mask |= pixel_shader->GetUsedTextureMaskAfterTranslation();
   }
+  if (draw_batch_.active && texture_cache_->HasPendingOutdatedTextures()) {
+    FlushDrawBatch();
+  }
   texture_cache_->RequestTextures(used_texture_mask);
+
+  if (draw_batch_.active) {
+    // Check whether this draw can be appended to the pending batch. The
+    // candidate viewport/scissor/system constants are computed using the
+    // current render target dimensions; if the draw targets a different render
+    // target, the raw register snapshot below rejects the batch.
+    bool compatible = true;
+    const uint32_t cand_rt_width = render_target_cache_->draw_width();
+    const uint32_t cand_rt_height = render_target_cache_->draw_height();
+    if (draw_batch_.vertex_shader != vertex_shader || draw_batch_.pixel_shader != pixel_shader ||
+        draw_batch_.vertex_modification != vertex_shader_modification.value ||
+        draw_batch_.pixel_modification != pixel_shader_modification.value ||
+        draw_batch_.interpolator_mask != interpolator_mask ||
+        draw_batch_.ps_param_gen_pos != ps_param_gen_pos ||
+        cand_rt_width != draw_batch_.draw_width ||
+        cand_rt_height != draw_batch_.draw_height ||
+        used_texture_mask != draw_batch_.used_texture_mask) {
+      compatible = false;
+    }
+    draw_util::ViewportInfo cand_viewport_info;
+    GLint cand_viewport[4] = {};
+    GLfloat cand_depth_range[2] = {};
+    GLint cand_scissor[4] = {};
+    uint32_t cand_color_mask = 0;
+    if (compatible) {
+      cand_color_mask =
+          pixel_shader
+              ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
+              : 0;
+      if (normalized_depth_control.value != draw_batch_.depth_control_bits ||
+          cand_color_mask != draw_batch_.color_mask) {
+        compatible = false;
+      }
+    }
+    if (compatible) {
+      draw_util::GetHostViewportInfo(
+          regs, 1, 1, true, cand_rt_width ? cand_rt_width : 8192,
+          cand_rt_height ? cand_rt_height : 8192, false, normalized_depth_control, false, false,
+          pixel_shader ? pixel_shader->writes_depth() : false, cand_viewport_info);
+      cand_viewport[0] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
+                             ? GLint(cand_viewport_info.xy_offset[0])
+                             : -1;
+      cand_viewport[1] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
+                             ? GLint(cand_rt_height) - GLint(cand_viewport_info.xy_offset[1]) -
+                                   GLint(cand_viewport_info.xy_extent[1])
+                             : -1;
+      cand_viewport[2] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
+                             ? GLint(cand_viewport_info.xy_extent[0])
+                             : 1;
+      cand_viewport[3] = (cand_viewport_info.xy_extent[0] && cand_viewport_info.xy_extent[1])
+                             ? GLint(cand_viewport_info.xy_extent[1])
+                             : 1;
+      cand_depth_range[0] = cand_viewport_info.z_min;
+      cand_depth_range[1] = cand_viewport_info.z_max;
+      draw_util::Scissor cand_scissor_info;
+      draw_util::GetScissor(regs, cand_scissor_info);
+      const uint32_t scissor_x = std::min(cand_scissor_info.offset[0], cand_rt_width);
+      const uint32_t scissor_y = std::min(cand_scissor_info.offset[1], cand_rt_height);
+      const uint32_t scissor_w = std::min(cand_scissor_info.extent[0], cand_rt_width - scissor_x);
+      const uint32_t scissor_h = std::min(cand_scissor_info.extent[1], cand_rt_height - scissor_y);
+      cand_scissor[0] = (scissor_w && scissor_h) ? GLint(scissor_x) : 0;
+      cand_scissor[1] = (scissor_w && scissor_h)
+                            ? GLint(cand_rt_height - scissor_y - scissor_h)
+                            : 0;
+      cand_scissor[2] = (scissor_w && scissor_h) ? GLint(scissor_w) : 0;
+      cand_scissor[3] = (scissor_w && scissor_h) ? GLint(scissor_h) : 0;
+      if (std::memcmp(cand_viewport, draw_batch_.viewport, sizeof(cand_viewport)) != 0 ||
+          std::memcmp(cand_depth_range, draw_batch_.depth_range, sizeof(cand_depth_range)) != 0 ||
+          std::memcmp(cand_scissor, draw_batch_.scissor_box, sizeof(cand_scissor)) != 0) {
+        compatible = false;
+      }
+    }
+    if (compatible) {
+      UpdateSystemConstantValues(processing_result, cand_viewport_info, used_texture_mask,
+                                 normalized_depth_control, cand_color_mask);
+      if (std::memcmp(&system_constants_, &draw_batch_.system_constants,
+                      sizeof(system_constants_)) != 0) {
+        compatible = false;
+      }
+    }
+    if (compatible) {
+      std::vector<uint32_t> raw_registers;
+      CaptureBatchRegisters(regs, raw_registers);
+      if (raw_registers != draw_batch_.raw_registers) {
+        compatible = false;
+      }
+      uint32_t bool_loop[8 + 32];
+      std::memcpy(bool_loop, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], sizeof(bool_loop));
+      if (std::memcmp(bool_loop, draw_batch_.bool_loop_constants, sizeof(bool_loop)) != 0) {
+        compatible = false;
+      }
+      uint32_t fetch_constants[32 * 6];
+      CaptureBatchFetchConstants(regs, *vertex_shader, fetch_constants);
+      if (std::memcmp(fetch_constants, draw_batch_.fetch_constants, sizeof(fetch_constants)) != 0) {
+        compatible = false;
+      }
+      std::vector<uint32_t> float_bits[2];
+      CaptureBatchFloatConstants(regs, vertex_shader->constant_register_map(),
+                                 XE_GPU_REG_SHADER_CONSTANT_000_X, float_bits[0]);
+      if (float_bits[0] != draw_batch_.float_constants_bits[0]) {
+        compatible = false;
+      }
+      if (pixel_shader) {
+        CaptureBatchFloatConstants(regs, pixel_shader->constant_register_map(),
+                                   XE_GPU_REG_SHADER_CONSTANT_256_X, float_bits[1]);
+        if (float_bits[1] != draw_batch_.float_constants_bits[1]) {
+          compatible = false;
+        }
+      }
+      if (processing_result.index_buffer_type !=
+              PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+          processing_result.host_primitive_type != xenos::PrimitiveType::kTriangleStrip ||
+          processing_result.host_draw_vertex_count != 4 ||
+          processing_result.host_vertex_shader_type !=
+              draw_batch_.processing_result.host_vertex_shader_type) {
+        compatible = false;
+      }
+    }
+    if (compatible) {
+      const uint32_t stride = draw_batch_.vertex_stride_words;
+      const xenos::xe_gpu_vertex_fetch_t vfetch =
+          regs.GetVertexFetch(draw_batch_.vertex_fetch_constant);
+      constexpr uint32_t kMaxUniform =
+          SpirvShaderTranslator::Features::kVertexMemoryUniformCount;
+      if (vfetch.type != xenos::FetchConstantType::kVertex ||
+          uint64_t(vfetch.size) < uint64_t(4) * stride ||
+          uint64_t(vfetch.address) + uint64_t(4) * stride > (SharedMemory::kBufferSize >> 2) ||
+          uint64_t(draw_batch_.quad_count + 1) * 6 * stride > kMaxUniform ||
+          draw_batch_.vertex_count + 6 - 1 > draw_batch_.vertex_index_max) {
+        compatible = false;
+      }
+    }
+    if (compatible) {
+      const uint32_t stride = draw_batch_.vertex_stride_words;
+      const xenos::xe_gpu_vertex_fetch_t vfetch =
+          regs.GetVertexFetch(draw_batch_.vertex_fetch_constant);
+      const uint32_t* source = reinterpret_cast<const uint32_t*>(
+          memory_->TranslatePhysical(uint32_t(vfetch.address) << 2));
+      const size_t base_index = draw_batch_.vertex_data.size();
+      draw_batch_.vertex_data.resize(base_index + size_t(6) * stride);
+      uint32_t* dest = draw_batch_.vertex_data.data() + base_index;
+      auto copy_vertex = [&](uint32_t out_vertex, uint32_t source_vertex) {
+        std::memcpy(dest + size_t(out_vertex) * stride,
+                    source + size_t(source_vertex) * stride, stride * sizeof(uint32_t));
+      };
+      copy_vertex(0, 0);
+      copy_vertex(1, 1);
+      copy_vertex(2, 2);
+      copy_vertex(3, 2);
+      copy_vertex(4, 1);
+      copy_vertex(5, 3);
+      ++draw_batch_.quad_count;
+      draw_batch_.vertex_count += 6;
+      ++frame_draw_index_;
+      ++g_frame_draw_stats.draws;
+      g_frame_draw_stats.vertices += processing_result.host_draw_vertex_count;
+      ++g_frame_draw_stats.programs[draw_batch_.program];
+      ++g_frame_draw_stats.primitives[uint32_t(processing_result.host_primitive_type)];
+      ++g_frame_draw_stats.vertex_counts[processing_result.host_draw_vertex_count];
+      draw_log("draw", processing_result.host_draw_vertex_count);
+      return true;
+    }
+    if (!compatible) {
+      FlushDrawBatch();
+    }
+  }
 
   const bool check_gl_errors = getenv("GLES_CHECK_GL_ERRORS") != nullptr;
   auto check_gl = [&](const char* stage) {
@@ -567,7 +862,11 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
       return true;
     }
   }
-  GetFunctions().UseProgram(program->program);
+  if (!gl_state_.program_valid || gl_state_.program != program->program) {
+    GetFunctions().UseProgram(program->program);
+    gl_state_.program = program->program;
+    gl_state_.program_valid = true;
+  }
   check_gl("use_program");
 
   // Viewport and scissor in the guest (top-down) coordinate space, mirrored to
@@ -581,15 +880,33 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
                                  /*allow_reverse_z=*/false, normalized_depth_control,
                                  /*convert_z_to_float24=*/false, /*full_float24_in_0_to_1=*/false,
                                  pixel_shader ? pixel_shader->writes_depth() : false, viewport_info);
-  if (viewport_info.xy_extent[0] && viewport_info.xy_extent[1]) {
-    GetFunctions().Viewport(GLint(viewport_info.xy_offset[0]),
-                   GLint(render_target_height) - GLint(viewport_info.xy_offset[1]) -
-                       GLint(viewport_info.xy_extent[1]),
-                   GLsizei(viewport_info.xy_extent[0]), GLsizei(viewport_info.xy_extent[1]));
-  } else {
-    GetFunctions().Viewport(-1, -1, 1, 1);
+  const GLint viewport_box[4] = {
+      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
+          ? GLint(viewport_info.xy_offset[0])
+          : -1,
+      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
+          ? GLint(render_target_height) - GLint(viewport_info.xy_offset[1]) -
+                GLint(viewport_info.xy_extent[1])
+          : -1,
+      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
+          ? GLint(viewport_info.xy_extent[0])
+          : 1,
+      (viewport_info.xy_extent[0] && viewport_info.xy_extent[1])
+          ? GLint(viewport_info.xy_extent[1])
+          : 1};
+  if (!gl_state_.viewport_valid ||
+      std::memcmp(gl_state_.viewport, viewport_box, sizeof(viewport_box)) != 0) {
+    GetFunctions().Viewport(viewport_box[0], viewport_box[1], viewport_box[2], viewport_box[3]);
+    std::memcpy(gl_state_.viewport, viewport_box, sizeof(viewport_box));
+    gl_state_.viewport_valid = true;
   }
-  GetFunctions().DepthRangef(viewport_info.z_min, viewport_info.z_max);
+  const GLfloat depth_range[2] = {viewport_info.z_min, viewport_info.z_max};
+  if (!gl_state_.depth_range_valid ||
+      std::memcmp(gl_state_.depth_range, depth_range, sizeof(depth_range)) != 0) {
+    GetFunctions().DepthRangef(depth_range[0], depth_range[1]);
+    std::memcpy(gl_state_.depth_range, depth_range, sizeof(depth_range));
+    gl_state_.depth_range_valid = true;
+  }
 
   draw_util::Scissor scissor;
   draw_util::GetScissor(regs, scissor);
@@ -597,14 +914,27 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   const uint32_t scissor_y = std::min(scissor.offset[1], render_target_height);
   const uint32_t scissor_w = std::min(scissor.extent[0], render_target_width - scissor_x);
   const uint32_t scissor_h = std::min(scissor.extent[1], render_target_height - scissor_y);
-  if (scissor_w && scissor_h) {
+  const GLint scissor_box[4] = {
+      GLint(scissor_x),
+      GLint(render_target_height - scissor_y - scissor_h),
+      GLsizei(scissor_w),
+      GLsizei(scissor_h)};
+  const GLint effective_scissor[4] = {
+      (scissor_w && scissor_h) ? scissor_box[0] : 0,
+      (scissor_w && scissor_h) ? scissor_box[1] : 0,
+      (scissor_w && scissor_h) ? scissor_box[2] : 0,
+      (scissor_w && scissor_h) ? scissor_box[3] : 0};
+  if (!gl_state_.scissor_enabled_valid || !gl_state_.scissor_enabled) {
     GetFunctions().Enable(GL_SCISSOR_TEST);
-    GetFunctions().Scissor(GLint(scissor_x),
-                  GLint(render_target_height - scissor_y - scissor_h), GLsizei(scissor_w),
-                  GLsizei(scissor_h));
-  } else {
-    GetFunctions().Enable(GL_SCISSOR_TEST);
-    GetFunctions().Scissor(0, 0, 0, 0);
+    gl_state_.scissor_enabled = true;
+    gl_state_.scissor_enabled_valid = true;
+  }
+  if (!gl_state_.scissor_box_valid ||
+      std::memcmp(gl_state_.scissor_box, effective_scissor, sizeof(effective_scissor)) != 0) {
+    GetFunctions().Scissor(effective_scissor[0], effective_scissor[1], effective_scissor[2],
+                           effective_scissor[3]);
+    std::memcpy(gl_state_.scissor_box, effective_scissor, sizeof(effective_scissor));
+    gl_state_.scissor_box_valid = true;
   }
 
   const uint32_t normalized_color_mask =
@@ -638,6 +968,14 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   }
   UpdateSystemConstantValues(processing_result, viewport_info, used_texture_mask,
                              normalized_depth_control, normalized_color_mask);
+  ++g_frame_draw_stats.draws;
+  if (processing_result.index_buffer_type != PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
+    ++g_frame_draw_stats.indexed;
+  }
+  g_frame_draw_stats.vertices += processing_result.host_draw_vertex_count;
+  ++g_frame_draw_stats.programs[program->program];
+  ++g_frame_draw_stats.primitives[uint32_t(processing_result.host_primitive_type)];
+  ++g_frame_draw_stats.vertex_counts[processing_result.host_draw_vertex_count];
   draw_log("draw", processing_result.host_draw_vertex_count);
   if (!getenv("GLES_SKIP_STAGE_CONSTANTS")) {
     SetStageConstants(*program, *vertex_shader, pixel_shader);
@@ -647,6 +985,95 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
     return false;
   }
   check_gl("textures");
+  if (batching_enabled_ && !draw_batch_.active && pixel_shader &&
+      processing_result.index_buffer_type == PrimitiveProcessor::ProcessedIndexBufferType::kNone &&
+      processing_result.host_primitive_type == xenos::PrimitiveType::kTriangleStrip &&
+      processing_result.host_vertex_shader_type == Shader::HostVertexShaderType::kVertex &&
+      processing_result.host_draw_vertex_count == 4 &&
+      vertex_shader->vertex_bindings().size() == 1 && program->vertex_memory_samplers.size() == 1 &&
+      system_constants_.vertex_base_index == 0 && system_constants_.vertex_index_min == 0 &&
+      system_constants_.vertex_index_max >= 5) {
+    const auto& binding = vertex_shader->vertex_bindings()[0];
+    const auto& memory_sampler = program->vertex_memory_samplers[0];
+    const uint32_t stride = binding.stride_words;
+    const uint32_t fetch_constant = binding.fetch_constant;
+    constexpr uint32_t kMaxUniform =
+        SpirvShaderTranslator::Features::kVertexMemoryUniformCount;
+    bool eligible = memory_sampler.uniform_array && !memory_sampler.is_index &&
+                    memory_sampler.uniform_location >= 0 &&
+                    memory_sampler.fetch_constant == fetch_constant && stride > 0 &&
+                    uint64_t(6) * stride <= kMaxUniform;
+    if (eligible) {
+      const uint32_t word = fetch_constant * 2;
+      for (const auto& sampler : program->samplers) {
+        const uint32_t start = sampler.fetch_constant * 6;
+        if ((word >= start && word < start + 6) ||
+            (word + 1 >= start && word + 1 < start + 6)) {
+          eligible = false;
+          break;
+        }
+      }
+    }
+    const xenos::xe_gpu_vertex_fetch_t vfetch = regs.GetVertexFetch(fetch_constant);
+    if (eligible &&
+        (vfetch.type != xenos::FetchConstantType::kVertex ||
+         uint64_t(vfetch.size) < uint64_t(4) * stride ||
+         uint64_t(vfetch.address) + uint64_t(4) * stride > (SharedMemory::kBufferSize >> 2))) {
+      eligible = false;
+    }
+    if (eligible) {
+      draw_batch_ = DrawBatch{};
+      DrawBatch& batch = draw_batch_;
+      batch.active = true;
+      batch.program = program->program;
+      batch.vertex_shader = vertex_shader;
+      batch.pixel_shader = pixel_shader;
+      batch.vertex_modification = vertex_shader_modification.value;
+      batch.pixel_modification = pixel_shader_modification.value;
+      batch.interpolator_mask = interpolator_mask;
+      batch.ps_param_gen_pos = ps_param_gen_pos;
+      batch.used_texture_mask = used_texture_mask;
+      batch.processing_result = processing_result;
+      batch.vertex_stride_words = stride;
+      batch.vertex_fetch_constant = fetch_constant;
+      batch.memory_uniform_location = memory_sampler.uniform_location;
+      batch.vertex_index_max = system_constants_.vertex_index_max;
+      batch.draw_width = render_target_width;
+      batch.draw_height = render_target_height;
+      std::memcpy(batch.viewport, viewport_box, sizeof(viewport_box));
+      std::memcpy(batch.depth_range, depth_range, sizeof(depth_range));
+      std::memcpy(batch.scissor_box, effective_scissor, sizeof(effective_scissor));
+      batch.depth_control_bits = normalized_depth_control.value;
+      batch.color_mask = normalized_color_mask;
+      batch.system_constants = system_constants_;
+      std::memcpy(batch.bool_loop_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+                  sizeof(batch.bool_loop_constants));
+      CaptureBatchFetchConstants(regs, *vertex_shader, batch.fetch_constants);
+      CaptureBatchFloatConstants(regs, vertex_shader->constant_register_map(),
+                                 XE_GPU_REG_SHADER_CONSTANT_000_X,
+                                 batch.float_constants_bits[0]);
+      CaptureBatchFloatConstants(regs, pixel_shader->constant_register_map(),
+                                 XE_GPU_REG_SHADER_CONSTANT_256_X,
+                                 batch.float_constants_bits[1]);
+      CaptureBatchRegisters(regs, batch.raw_registers);
+      const uint32_t* source = reinterpret_cast<const uint32_t*>(
+          memory_->TranslatePhysical(uint32_t(vfetch.address) << 2));
+      batch.vertex_data.resize(size_t(6) * stride);
+      auto copy_vertex = [&](uint32_t out_vertex, uint32_t source_vertex) {
+        std::memcpy(batch.vertex_data.data() + size_t(out_vertex) * stride,
+                    source + size_t(source_vertex) * stride, stride * sizeof(uint32_t));
+      };
+      copy_vertex(0, 0);
+      copy_vertex(1, 1);
+      copy_vertex(2, 2);
+      copy_vertex(3, 2);
+      copy_vertex(4, 1);
+      copy_vertex(5, 3);
+      batch.quad_count = 1;
+      batch.vertex_count = 6;
+      return true;
+    }
+  }
   uint32_t index_bytes = 0;
   if (processing_result.index_buffer_type != PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
     index_bytes = processing_result.host_draw_vertex_count *
@@ -1194,12 +1621,16 @@ bool GlesCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t in
   } else {
     readback("guest");
   }
-  GetFunctions().BindSampler(0, 0);
+  if (DebugKnobsEnabled()) {
+    gl_state_.Invalidate();
+    program_uniform_cache_.clear();
+  }
   return drawn;
 }
 
 bool GlesCommandProcessor::DrawPrimitives(
     const PrimitiveProcessor::ProcessingResult& processing_result) {
+  ++g_frame_draw_stats.gl_draws;
   const GLenum host_primitive = PrimitiveTypeToGL(processing_result.host_primitive_type);
   const GLenum index_type = processing_result.host_index_format == xenos::IndexFormat::kInt16
                                 ? GL_UNSIGNED_SHORT
@@ -1298,106 +1729,196 @@ void GlesCommandProcessor::ApplyRenderState(reg::RB_DEPTHCONTROL normalized_dept
                                             uint32_t normalized_color_mask,
                                             bool primitive_polygonal) {
   const RegisterFile& regs = *register_file_;
+  auto& gl = GetFunctions();
+  auto& state = gl_state_;
   if (getenv("GLES_FORCE_STATE")) {
-    GetFunctions().Disable(GL_DEPTH_TEST);
-    GetFunctions().Disable(GL_STENCIL_TEST);
-    GetFunctions().Disable(GL_BLEND);
-    GetFunctions().Disable(GL_CULL_FACE);
-    GetFunctions().Disable(GL_SCISSOR_TEST);
-    GetFunctions().ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.Disable(GL_STENCIL_TEST);
+    gl.Disable(GL_BLEND);
+    gl.Disable(GL_CULL_FACE);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    state.Invalidate();
     return;
   }
 
-  if (normalized_depth_control.z_enable) {
-    GetFunctions().Enable(GL_DEPTH_TEST);
-    GetFunctions().DepthFunc(CompareFuncToGL(normalized_depth_control.zfunc));
-    GetFunctions().DepthMask(normalized_depth_control.z_write_enable ? GL_TRUE : GL_FALSE);
-  } else {
-    GetFunctions().Disable(GL_DEPTH_TEST);
-    GetFunctions().DepthMask(GLenum(GL_FALSE));
+  const bool depth_test = normalized_depth_control.z_enable != 0;
+  if (!state.depth_test_valid || state.depth_test != depth_test) {
+    if (depth_test) {
+      gl.Enable(GL_DEPTH_TEST);
+    } else {
+      gl.Disable(GL_DEPTH_TEST);
+    }
+    state.depth_test = depth_test;
+    state.depth_test_valid = true;
+  }
+  if (depth_test) {
+    const GLenum depth_func = CompareFuncToGL(normalized_depth_control.zfunc);
+    if (!state.depth_func_valid || state.depth_func != depth_func) {
+      gl.DepthFunc(depth_func);
+      state.depth_func = depth_func;
+      state.depth_func_valid = true;
+    }
+  }
+  const GLboolean depth_mask =
+      depth_test && normalized_depth_control.z_write_enable ? GL_TRUE : GL_FALSE;
+  if (!state.depth_mask_valid || state.depth_mask != depth_mask) {
+    gl.DepthMask(depth_mask);
+    state.depth_mask = depth_mask;
+    state.depth_mask_valid = true;
   }
 
-  if (normalized_depth_control.stencil_enable) {
-    GetFunctions().Enable(GL_STENCIL_TEST);
+  const bool stencil_test = normalized_depth_control.stencil_enable != 0;
+  if (!state.stencil_test_valid || state.stencil_test != stencil_test) {
+    if (stencil_test) {
+      gl.Enable(GL_STENCIL_TEST);
+    } else {
+      gl.Disable(GL_STENCIL_TEST);
+    }
+    state.stencil_test = stencil_test;
+    state.stencil_test_valid = true;
+  }
+  if (stencil_test) {
     auto stencil_front = regs.Get<reg::RB_STENCILREFMASK>();
     auto stencil_back = regs.Get<reg::RB_STENCILREFMASK>(
         primitive_polygonal && normalized_depth_control.backface_enable
             ? XE_GPU_REG_RB_STENCILREFMASK_BF
             : XE_GPU_REG_RB_STENCILREFMASK);
-    GetFunctions().StencilFuncSeparate(GL_FRONT, CompareFuncToGL(normalized_depth_control.stencilfunc),
-                              GLint(stencil_front.stencilref), stencil_front.stencilmask);
-    GetFunctions().StencilOpSeparate(GL_FRONT, StencilOpToGL(normalized_depth_control.stencilfail),
-                            StencilOpToGL(normalized_depth_control.stencilzfail),
-                            StencilOpToGL(normalized_depth_control.stencilzpass));
-    GetFunctions().StencilMaskSeparate(GL_FRONT, stencil_front.stencilwritemask);
+    gl.StencilFuncSeparate(GL_FRONT, CompareFuncToGL(normalized_depth_control.stencilfunc),
+                           GLint(stencil_front.stencilref), stencil_front.stencilmask);
+    gl.StencilOpSeparate(GL_FRONT, StencilOpToGL(normalized_depth_control.stencilfail),
+                         StencilOpToGL(normalized_depth_control.stencilzfail),
+                         StencilOpToGL(normalized_depth_control.stencilzpass));
+    gl.StencilMaskSeparate(GL_FRONT, stencil_front.stencilwritemask);
     if (primitive_polygonal && normalized_depth_control.backface_enable) {
-      GetFunctions().StencilFuncSeparate(GL_BACK, CompareFuncToGL(normalized_depth_control.stencilfunc_bf),
-                                GLint(stencil_back.stencilref), stencil_back.stencilmask);
-      GetFunctions().StencilOpSeparate(GL_BACK, StencilOpToGL(normalized_depth_control.stencilfail_bf),
-                              StencilOpToGL(normalized_depth_control.stencilzfail_bf),
-                              StencilOpToGL(normalized_depth_control.stencilzpass_bf));
-      GetFunctions().StencilMaskSeparate(GL_BACK, stencil_back.stencilwritemask);
+      gl.StencilFuncSeparate(GL_BACK, CompareFuncToGL(normalized_depth_control.stencilfunc_bf),
+                             GLint(stencil_back.stencilref), stencil_back.stencilmask);
+      gl.StencilOpSeparate(GL_BACK, StencilOpToGL(normalized_depth_control.stencilfail_bf),
+                           StencilOpToGL(normalized_depth_control.stencilzfail_bf),
+                           StencilOpToGL(normalized_depth_control.stencilzpass_bf));
+      gl.StencilMaskSeparate(GL_BACK, stencil_back.stencilwritemask);
     } else {
-      GetFunctions().StencilFuncSeparate(GL_BACK, CompareFuncToGL(normalized_depth_control.stencilfunc),
-                                GLint(stencil_front.stencilref), stencil_front.stencilmask);
-      GetFunctions().StencilOpSeparate(GL_BACK, StencilOpToGL(normalized_depth_control.stencilfail),
-                              StencilOpToGL(normalized_depth_control.stencilzfail),
-                              StencilOpToGL(normalized_depth_control.stencilzpass));
-      GetFunctions().StencilMaskSeparate(GL_BACK, stencil_front.stencilwritemask);
+      gl.StencilFuncSeparate(GL_BACK, CompareFuncToGL(normalized_depth_control.stencilfunc),
+                             GLint(stencil_front.stencilref), stencil_front.stencilmask);
+      gl.StencilOpSeparate(GL_BACK, StencilOpToGL(normalized_depth_control.stencilfail),
+                           StencilOpToGL(normalized_depth_control.stencilzfail),
+                           StencilOpToGL(normalized_depth_control.stencilzpass));
+      gl.StencilMaskSeparate(GL_BACK, stencil_front.stencilwritemask);
     }
-  } else {
-    GetFunctions().Disable(GL_STENCIL_TEST);
   }
 
   auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
-  if (primitive_polygonal && (pa_su_sc_mode_cntl.cull_front || pa_su_sc_mode_cntl.cull_back)) {
-    GetFunctions().Enable(GL_CULL_FACE);
-    if (pa_su_sc_mode_cntl.cull_front && pa_su_sc_mode_cntl.cull_back) {
-      GetFunctions().CullFace(GL_FRONT_AND_BACK);
-    } else if (pa_su_sc_mode_cntl.cull_front) {
-      GetFunctions().CullFace(GL_FRONT);
+  const bool cull_enabled =
+      primitive_polygonal && (pa_su_sc_mode_cntl.cull_front || pa_su_sc_mode_cntl.cull_back);
+  if (!state.cull_face_valid || state.cull_face != cull_enabled) {
+    if (cull_enabled) {
+      gl.Enable(GL_CULL_FACE);
     } else {
-      GetFunctions().CullFace(GL_BACK);
+      gl.Disable(GL_CULL_FACE);
     }
-    GetFunctions().FrontFace(pa_su_sc_mode_cntl.face ? GL_CW : GL_CCW);
-  } else {
-    GetFunctions().Disable(GL_CULL_FACE);
+    state.cull_face = cull_enabled;
+    state.cull_face_valid = true;
+  }
+  if (cull_enabled) {
+    const GLenum cull_mode =
+        pa_su_sc_mode_cntl.cull_front && pa_su_sc_mode_cntl.cull_back
+            ? GL_FRONT_AND_BACK
+            : (pa_su_sc_mode_cntl.cull_front ? GL_FRONT : GL_BACK);
+    if (!state.cull_mode_valid || state.cull_mode != cull_mode) {
+      gl.CullFace(cull_mode);
+      state.cull_mode = cull_mode;
+      state.cull_mode_valid = true;
+    }
+    const GLenum front_face = pa_su_sc_mode_cntl.face ? GL_CW : GL_CCW;
+    if (!state.front_face_valid || state.front_face != front_face) {
+      gl.FrontFace(front_face);
+      state.front_face = front_face;
+      state.front_face_valid = true;
+    }
   }
 
   // Only the first color render target is currently attached.
   const uint32_t color_mask = normalized_color_mask & 0b1111;
+  const GLboolean color_mask_bits[4] = {
+      static_cast<GLboolean>((color_mask & 1) ? GL_TRUE : GL_FALSE),
+      static_cast<GLboolean>((color_mask & 2) ? GL_TRUE : GL_FALSE),
+      static_cast<GLboolean>((color_mask & 4) ? GL_TRUE : GL_FALSE),
+      static_cast<GLboolean>((color_mask & 8) ? GL_TRUE : GL_FALSE)};
+  if (!state.color_mask_valid ||
+      std::memcmp(state.color_mask, color_mask_bits, sizeof(color_mask_bits)) != 0) {
+    gl.ColorMask(color_mask_bits[0], color_mask_bits[1], color_mask_bits[2], color_mask_bits[3]);
+    std::memcpy(state.color_mask, color_mask_bits, sizeof(color_mask_bits));
+    state.color_mask_valid = true;
+  }
   if (color_mask) {
-    GetFunctions().ColorMask((color_mask & 1) ? GL_TRUE : GL_FALSE, (color_mask & 2) ? GL_TRUE : GL_FALSE,
-                    (color_mask & 4) ? GL_TRUE : GL_FALSE, (color_mask & 8) ? GL_TRUE : GL_FALSE);
-    auto blend_control = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[0]);
-    GetFunctions().BlendFuncSeparate(BlendFactorToGL(blend_control.color_srcblend),
-                            BlendFactorToGL(blend_control.color_destblend),
-                            BlendFactorToGL(blend_control.alpha_srcblend),
-                            BlendFactorToGL(blend_control.alpha_destblend));
-    GetFunctions().BlendEquationSeparate(BlendOpToGL(blend_control.color_comb_fcn),
-                                BlendOpToGL(blend_control.alpha_comb_fcn));
-    GetFunctions().BlendColor(regs.Get<float>(XE_GPU_REG_RB_BLEND_RED),
-                     regs.Get<float>(XE_GPU_REG_RB_BLEND_GREEN),
-                     regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE),
-                     regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA));
-    GetFunctions().Enable(GL_BLEND);
-  } else {
-    GetFunctions().ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    GetFunctions().Disable(GL_BLEND);
+    auto blend_control =
+        regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[0]);
+    const GLenum src_rgb = BlendFactorToGL(blend_control.color_srcblend);
+    const GLenum dst_rgb = BlendFactorToGL(blend_control.color_destblend);
+    const GLenum src_alpha = BlendFactorToGL(blend_control.alpha_srcblend);
+    const GLenum dst_alpha = BlendFactorToGL(blend_control.alpha_destblend);
+    if (!state.blend_func_valid || state.blend_src_rgb != src_rgb ||
+        state.blend_dst_rgb != dst_rgb || state.blend_src_alpha != src_alpha ||
+        state.blend_dst_alpha != dst_alpha) {
+      gl.BlendFuncSeparate(src_rgb, dst_rgb, src_alpha, dst_alpha);
+      state.blend_src_rgb = src_rgb;
+      state.blend_dst_rgb = dst_rgb;
+      state.blend_src_alpha = src_alpha;
+      state.blend_dst_alpha = dst_alpha;
+      state.blend_func_valid = true;
+    }
+    const GLenum eq_rgb = BlendOpToGL(blend_control.color_comb_fcn);
+    const GLenum eq_alpha = BlendOpToGL(blend_control.alpha_comb_fcn);
+    if (!state.blend_eq_valid || state.blend_eq_rgb != eq_rgb || state.blend_eq_alpha != eq_alpha) {
+      gl.BlendEquationSeparate(eq_rgb, eq_alpha);
+      state.blend_eq_rgb = eq_rgb;
+      state.blend_eq_alpha = eq_alpha;
+      state.blend_eq_valid = true;
+    }
+    const GLfloat blend_color[4] = {regs.Get<float>(XE_GPU_REG_RB_BLEND_RED),
+                                    regs.Get<float>(XE_GPU_REG_RB_BLEND_GREEN),
+                                    regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE),
+                                    regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA)};
+    if (!state.blend_color_valid ||
+        std::memcmp(state.blend_color, blend_color, sizeof(blend_color)) != 0) {
+      gl.BlendColor(blend_color[0], blend_color[1], blend_color[2], blend_color[3]);
+      std::memcpy(state.blend_color, blend_color, sizeof(blend_color));
+      state.blend_color_valid = true;
+    }
+    if (!state.blend_valid || !state.blend) {
+      gl.Enable(GL_BLEND);
+      state.blend = true;
+      state.blend_valid = true;
+    }
+  } else if (!state.blend_valid || state.blend) {
+    gl.Disable(GL_BLEND);
+    state.blend = false;
+    state.blend_valid = true;
   }
 
+  bool polygon_offset = false;
+  float slope_factor = 0.0f, constant_factor = 0.0f;
   if (primitive_polygonal) {
-    float slope_factor, constant_factor;
     draw_util::GetPreferredFacePolygonOffset(regs, primitive_polygonal, slope_factor,
                                              constant_factor);
-    if (slope_factor != 0.0f || constant_factor != 0.0f) {
-      GetFunctions().Enable(GL_POLYGON_OFFSET_FILL);
-      GetFunctions().PolygonOffset(slope_factor, constant_factor);
+    polygon_offset = slope_factor != 0.0f || constant_factor != 0.0f;
+  }
+  if (!state.polygon_offset_valid || state.polygon_offset != polygon_offset) {
+    if (polygon_offset) {
+      gl.Enable(GL_POLYGON_OFFSET_FILL);
     } else {
-      GetFunctions().Disable(GL_POLYGON_OFFSET_FILL);
+      gl.Disable(GL_POLYGON_OFFSET_FILL);
     }
-  } else {
-    GetFunctions().Disable(GL_POLYGON_OFFSET_FILL);
+    state.polygon_offset = polygon_offset;
+    state.polygon_offset_valid = true;
+  }
+  if (polygon_offset &&
+      (!state.poly_offset_values_valid || state.poly_offset_factor != slope_factor ||
+       state.poly_offset_units != constant_factor)) {
+    gl.PolygonOffset(slope_factor, constant_factor);
+    state.poly_offset_factor = slope_factor;
+    state.poly_offset_units = constant_factor;
+    state.poly_offset_values_valid = true;
   }
 }
 
@@ -1570,12 +2091,35 @@ void GlesCommandProcessor::SetStageConstants(const GlesProgram& program,
   std::memcpy(fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0],
               sizeof(fetch_constants));
 
+  ProgramUniformCache& program_cache = program_uniform_cache_[program.program];
+  auto system_uniform_bytes = [](const SystemConstantUniform& uniform) -> uint32_t {
+    switch (uniform.type) {
+      case SystemConstantType::kUInt:
+      case SystemConstantType::kInt:
+      case SystemConstantType::kFloat:
+        return 4;
+      case SystemConstantType::kVec2:
+      case SystemConstantType::kUVec2:
+        return 8;
+      case SystemConstantType::kVec3:
+        return 12;
+      case SystemConstantType::kVec4:
+        return 16;
+      case SystemConstantType::kUVec4Array:
+      case SystemConstantType::kVec4Array:
+        return 16 * uniform.count;
+    }
+    return 0;
+  };
+
   const uint8_t* system_constants = reinterpret_cast<const uint8_t*>(&system_constants_);
   for (uint32_t stage = 0; stage < 2; ++stage) {
     const GlesProgram::StageUniforms& uniforms = program.stage_uniforms[stage];
     if (stage == 1 && (!pixel_shader || getenv("GLES_SKIP_PS_CONSTANTS"))) {
       continue;
     }
+    ProgramUniformCache::Stage& stage_cache = program_cache.stages[stage];
+    uint8_t* cached_system = reinterpret_cast<uint8_t*>(&stage_cache.system);
     for (uint32_t i = 0; i < kSystemConstantUniformCount; ++i) {
       const int32_t location = uniforms.system[i];
       if (location < 0) {
@@ -1583,6 +2127,11 @@ void GlesCommandProcessor::SetStageConstants(const GlesProgram& program,
       }
       const SystemConstantUniform& uniform = kSystemConstantUniforms[i];
       const uint8_t* value = system_constants + uniform.offset;
+      const uint32_t bytes = system_uniform_bytes(uniform);
+      if (uniform_cache_enabled_ && stage_cache.system_field_valid[i] &&
+          std::memcmp(cached_system + uniform.offset, value, bytes) == 0) {
+        continue;
+      }
       switch (uniform.type) {
         case SystemConstantType::kUInt:
           GetFunctions().Uniform1ui(location, *reinterpret_cast<const uint32_t*>(value));
@@ -1614,15 +2163,35 @@ void GlesCommandProcessor::SetStageConstants(const GlesProgram& program,
                                     reinterpret_cast<const float*>(value));
           break;
       }
+      std::memcpy(cached_system + uniform.offset, value, bytes);
+      stage_cache.system_field_valid[i] = true;
     }
     if (uniforms.bool_constants >= 0) {
-      GetFunctions().Uniform4uiv(uniforms.bool_constants, 2, bool_loop_constants);
+      constexpr uint32_t kBytes = sizeof(uint32_t) * 8;
+      if (!uniform_cache_enabled_ || !stage_cache.bool_constants_valid ||
+          std::memcmp(stage_cache.bool_constants, bool_loop_constants, kBytes) != 0) {
+        GetFunctions().Uniform4uiv(uniforms.bool_constants, 2, bool_loop_constants);
+        std::memcpy(stage_cache.bool_constants, bool_loop_constants, kBytes);
+        stage_cache.bool_constants_valid = true;
+      }
     }
     if (uniforms.loop_constants >= 0) {
-      GetFunctions().Uniform4uiv(uniforms.loop_constants, 8, bool_loop_constants + 8);
+      constexpr uint32_t kBytes = sizeof(uint32_t) * 32;
+      if (!uniform_cache_enabled_ || !stage_cache.loop_constants_valid ||
+          std::memcmp(stage_cache.loop_constants, bool_loop_constants + 8, kBytes) != 0) {
+        GetFunctions().Uniform4uiv(uniforms.loop_constants, 8, bool_loop_constants + 8);
+        std::memcpy(stage_cache.loop_constants, bool_loop_constants + 8, kBytes);
+        stage_cache.loop_constants_valid = true;
+      }
     }
     if (uniforms.fetch_constants >= 0) {
-      GetFunctions().Uniform4uiv(uniforms.fetch_constants, 48, fetch_constants);
+      if (!uniform_cache_enabled_ || !stage_cache.fetch_constants_valid ||
+          std::memcmp(stage_cache.fetch_constants, fetch_constants, sizeof(fetch_constants)) !=
+              0) {
+        GetFunctions().Uniform4uiv(uniforms.fetch_constants, 48, fetch_constants);
+        std::memcpy(stage_cache.fetch_constants, fetch_constants, sizeof(fetch_constants));
+        stage_cache.fetch_constants_valid = true;
+      }
     }
   }
 
@@ -1645,7 +2214,17 @@ void GlesCommandProcessor::SetStageConstants(const GlesProgram& program,
         offset += 4;
       }
     }
+    const size_t float_value_count = size_t(constant_map.float_count) * 4;
+    ProgramUniformCache::Stage& stage_cache = program_cache.stages[stage];
+    if (uniform_cache_enabled_ && stage_cache.float_constants_valid &&
+        stage_cache.float_constants.size() == float_value_count &&
+        std::memcmp(stage_cache.float_constants.data(), constants,
+                    float_value_count * sizeof(float)) == 0) {
+      return;
+    }
     GetFunctions().Uniform4fv(location, GLsizei(constant_map.float_count), constants);
+    stage_cache.float_constants.assign(constants, constants + float_value_count);
+    stage_cache.float_constants_valid = true;
   };
   upload_float_constants(vertex_shader.constant_register_map(), XE_GPU_REG_SHADER_CONSTANT_000_X,
                          0);
@@ -1692,6 +2271,19 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
     }
   }
   uint32_t texture_unit = 0;
+  ProgramUniformCache& program_cache = program_uniform_cache_[program.program];
+  auto set_int_uniform = [&](int32_t location, int32_t value) {
+    if (location < 0) {
+      return;
+    }
+    auto it = program_cache.int_uniforms.find(location);
+    if (uniform_cache_enabled_ && it != program_cache.int_uniforms.end() &&
+        it->second == value) {
+      return;
+    }
+    GetFunctions().Uniform1i(location, value);
+    program_cache.int_uniforms[location] = value;
+  };
   static std::set<GLuint> logged_texture_programs;
   const bool log_textures =
       getenv("GLES_LOG_BINDINGS") && logged_texture_programs.insert(program.program).second;
@@ -1714,10 +2306,25 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
     if (getenv("GLES_DEBUG_TEXTURE") && debug_white_texture_) {
       texture = debug_white_texture_;
     }
-    BindTextureUnit(texture_unit, target, texture);
-    if (!getenv("GLES_NO_SWIZZLE")) {
-      GlesTextureCache::ApplySwizzle(
-          target, texture_cache_->GetActiveBindingSwizzle(sampler.fetch_constant));
+    auto& unit_state = gl_state_.texture_units[texture_unit];
+    const bool texture_changed = !unit_state.valid || unit_state.target != target ||
+                                 unit_state.texture != texture;
+    if (texture_changed) {
+      BindTextureUnit(texture_unit, target, texture);
+      unit_state.valid = true;
+      unit_state.target = target;
+      unit_state.texture = texture;
+      unit_state.swizzle_valid = false;
+    }
+    const uint32_t swizzle = texture_cache_->GetActiveBindingSwizzle(sampler.fetch_constant);
+    if (!getenv("GLES_NO_SWIZZLE") &&
+        (!unit_state.swizzle_valid || unit_state.swizzle != swizzle)) {
+      if (!texture_changed) {
+        GetFunctions().ActiveTexture(GLenum(GL_TEXTURE0 + texture_unit));
+      }
+      GlesTextureCache::ApplySwizzle(target, swizzle);
+      unit_state.swizzle = swizzle;
+      unit_state.swizzle_valid = true;
     }
     GlesShader::SamplerBinding shader_sampler_binding;
     shader_sampler_binding.fetch_constant = sampler.fetch_constant;
@@ -1730,10 +2337,12 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
             ? 0
             : texture_cache_->GetOrCreateSampler(
                   texture_cache_->GetSamplerParameters(shader_sampler_binding));
-    GetFunctions().BindSampler(texture_unit, sampler_object);
-    if (sampler.uniform_location >= 0) {
-      GetFunctions().Uniform1i(sampler.uniform_location, GLint(texture_unit));
+    if (!unit_state.sampler_valid || unit_state.sampler != sampler_object) {
+      GetFunctions().BindSampler(texture_unit, sampler_object);
+      unit_state.sampler = sampler_object;
+      unit_state.sampler_valid = true;
     }
+    set_int_uniform(sampler.uniform_location, int32_t(texture_unit));
     if (log_textures) {
       GLint value = -1;
       if (sampler.uniform_location >= 0) {
@@ -1761,23 +2370,45 @@ bool GlesCommandProcessor::BindTextures(const GlesProgram& program,
     }
     BindTextureUnit(kDebugSamplerUnit, GL_TEXTURE_2D_ARRAY, debug_texture);
     GetFunctions().BindSampler(kDebugSamplerUnit, 0);
-    GetFunctions().Uniform1i(program.debug_sampler_location, GLint(kDebugSamplerUnit));
+    set_int_uniform(program.debug_sampler_location, int32_t(kDebugSamplerUnit));
   }
   return true;
 }
 
-void GlesCommandProcessor::UploadMemoryUniform(GLint location, const void* data,
+void GlesCommandProcessor::UploadMemoryUniform(GLuint program, GLint location, const void* data,
                                                uint32_t dword_count) {
   if (location < 0) {
     return;
   }
   const uint32_t count = SpirvShaderTranslator::Features::kVertexMemoryUniformCount;
-  memory_uniform_staging_.assign(count, 0);
-  const uint32_t copy_count = std::min(dword_count, count);
-  if (data && copy_count) {
-    std::memcpy(memory_uniform_staging_.data(), data, size_t(copy_count) * 4);
+  auto& cached = program_uniform_cache_[program].memory_uniforms[location];
+  if (cached.size() != count) {
+    cached.assign(count, 0);
   }
-  GetFunctions().Uniform1uiv(location, GLsizei(count), memory_uniform_staging_.data());
+  const uint32_t copy_count = data ? std::min(dword_count, count) : 0;
+  bool changed = !uniform_cache_enabled_;
+  if (!changed) {
+    if (copy_count && std::memcmp(cached.data(), data, size_t(copy_count) * 4) != 0) {
+      changed = true;
+    } else {
+      for (uint32_t i = copy_count; i < count; ++i) {
+        if (cached[i] != 0) {
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  if (copy_count) {
+    std::memcpy(cached.data(), data, size_t(copy_count) * 4);
+  }
+  if (copy_count < count) {
+    std::memset(cached.data() + copy_count, 0, size_t(count - copy_count) * 4);
+  }
+  GetFunctions().Uniform1uiv(location, GLsizei(count), cached.data());
 }
 
 GLuint GlesCommandProcessor::UploadUintTexture(VertexMemoryTexture& destination, const void* data,
@@ -1853,6 +2484,19 @@ bool GlesCommandProcessor::BindVertexMemoryTextures(const GlesProgram& program,
     return true;
   }
   const bool log_bindings = getenv("GLES_LOG_BINDINGS") != nullptr;
+  ProgramUniformCache& program_cache = program_uniform_cache_[program.program];
+  auto set_int_uniform = [&](int32_t location, int32_t value) {
+    if (location < 0) {
+      return;
+    }
+    auto it = program_cache.int_uniforms.find(location);
+    if (uniform_cache_enabled_ && it != program_cache.int_uniforms.end() &&
+        it->second == value) {
+      return;
+    }
+    GetFunctions().Uniform1i(location, value);
+    program_cache.int_uniforms[location] = value;
+  };
   static std::set<GLuint> logged_programs;
   const bool log_this = log_bindings && logged_programs.insert(program.program).second;
   if (log_this) {
@@ -1904,7 +2548,7 @@ bool GlesCommandProcessor::BindVertexMemoryTextures(const GlesProgram& program,
           dwords = vfetch.size;
         }
       }
-      UploadMemoryUniform(sampler.uniform_location, data, dwords);
+      UploadMemoryUniform(program.program, sampler.uniform_location, data, dwords);
       if (log_this) {
         fprintf(stderr, "  memory uniform[%s] fc=%u loc=%d dwords=%u\n",
                 sampler.is_index ? "index" : "vertex", sampler.fetch_constant,
@@ -1973,9 +2617,7 @@ bool GlesCommandProcessor::BindVertexMemoryTextures(const GlesProgram& program,
     }
     BindTextureUnit(texture_unit, GL_TEXTURE_2D, texture);
     GetFunctions().BindSampler(texture_unit, 0);
-    if (sampler.uniform_location >= 0) {
-      GetFunctions().Uniform1i(sampler.uniform_location, GLint(texture_unit));
-    }
+    set_int_uniform(sampler.uniform_location, int32_t(texture_unit));
     if (log_this) {
       GLint value = -1;
       if (sampler.uniform_location >= 0) {
@@ -2024,6 +2666,7 @@ void GlesCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
 }
 
 bool GlesCommandProcessor::IssueCopy() {
+  FlushDrawBatch();
   ScopedAccumulator resolve_timer{&g_resolve_seconds_accumulated};
   // Diagnostic: measure the frame without the EDRAM readback. The presented
   // image comes from guest memory (the resolved texture), so this renders
@@ -2038,8 +2681,12 @@ bool GlesCommandProcessor::IssueCopy() {
   }
   uint32_t written_address = 0;
   uint32_t written_length = 0;
-  if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
-                                     written_length)) {
+  const bool resolve_ok =
+      render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
+                                    written_length);
+  // Resolve clears/blits may change GL state outside the draw state cache.
+  gl_state_.Invalidate();
+  if (!resolve_ok) {
     static bool logged = false;
     if (!logged) {
       logged = true;
@@ -2204,7 +2851,27 @@ void GlesCommandProcessor::PresentRenderTargetTexture(GLuint texture, uint32_t w
 
 void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                      uint32_t frontbuffer_height) {
+  FlushDrawBatch();
   frame_draw_index_ = 0;
+  if (getenv("GLES_LOG_FRAME_DRAWS")) {
+    std::string detail;
+    detail += " programs:";
+    for (const auto& entry : g_frame_draw_stats.programs) {
+      detail += " " + std::to_string(entry.first) + "x" + std::to_string(entry.second);
+    }
+    detail += " prims:";
+    for (const auto& entry : g_frame_draw_stats.primitives) {
+      detail += " " + std::to_string(entry.first) + "x" + std::to_string(entry.second);
+    }
+    detail += " vcounts:";
+    for (const auto& entry : g_frame_draw_stats.vertex_counts) {
+      detail += " " + std::to_string(entry.first) + "x" + std::to_string(entry.second);
+    }
+    REXGPU_INFO("GLES frame draws: {} (indexed {}, {} verts, {} GL draws);{}",
+                g_frame_draw_stats.draws, g_frame_draw_stats.indexed, g_frame_draw_stats.vertices,
+                g_frame_draw_stats.gl_draws, detail);
+  }
+  g_frame_draw_stats = {};
   const auto swap_now = std::chrono::steady_clock::now();
   static auto last_swap_time = swap_now;
   static bool have_last_swap = false;
@@ -2363,24 +3030,40 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
     const uint32_t resolved_width = render_target_cache_->gpu_resolved_width();
     const uint32_t resolved_height = render_target_cache_->gpu_resolved_height();
     const xenos::TextureFormat resolved_format = render_target_cache_->gpu_resolved_format();
-    if (texture_cache_->UpdateSwapTextureFromGpuResolved(
+    if (texture_cache_->IsSwapTextureRange(resolved_address, resolved_width, resolved_height,
+                                           resolved_format)) {
+      texture_cache_->SetPendingGpuResolvedSwapSource(
+          resolved_address, resolved_width, resolved_height, resolved_format,
+          render_target_cache_->gpu_resolved_framebuffer());
+      if (!texture_cache_->HasSwapTextureEntry(resolved_address, resolved_width, resolved_height,
+                                               resolved_format)) {
+        // Present straight from the linear GPU-resolved texture. The texture
+        // cache entry is only materialised lazily if a guest draw samples it.
+        swap_texture = render_target_cache_->gpu_resolved_texture();
+        swap_target = GL_TEXTURE_2D;
+        swap_width = resolved_width;
+        swap_height = resolved_height;
+        swap_format = resolved_format;
+      }
+    }
+    if (!swap_texture &&
+        !texture_cache_->UpdateSwapTextureFromGpuResolved(
             resolved_address, resolved_width, resolved_height, resolved_format,
             render_target_cache_->gpu_resolved_framebuffer())) {
-      // RequestSwapTexture below finds the updated, already up-to-date texture
-      // and does not reload/decode it from guest memory.
-    } else if (render_target_cache_->gpu_resolved_texture()) {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        REXGPU_WARN(
-            "GLES: GPU-resolved image does not match the swap fetch constant; presenting it "
-            "directly");
+      if (render_target_cache_->gpu_resolved_texture()) {
+        static bool logged = false;
+        if (!logged) {
+          logged = true;
+          REXGPU_WARN(
+              "GLES: GPU-resolved image does not match the swap fetch constant; presenting it "
+              "directly");
+        }
+        swap_texture = render_target_cache_->gpu_resolved_texture();
+        swap_target = GL_TEXTURE_2D;
+        swap_width = resolved_width;
+        swap_height = resolved_height;
+        swap_format = resolved_format;
       }
-      swap_texture = render_target_cache_->gpu_resolved_texture();
-      swap_target = GL_TEXTURE_2D;
-      swap_width = resolved_width;
-      swap_height = resolved_height;
-      swap_format = resolved_format;
     }
     render_target_cache_->ConsumeGpuResolvedImage();
   }
@@ -2403,6 +3086,8 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
         }
         return true;
       });
+  // Presentation resets viewport/scissor/blend and may draw the overlay.
+  gl_state_.Invalidate();
 }
 
 }  // namespace rex::graphics::gles

@@ -158,12 +158,20 @@ bool GlesTextureCache::Initialize() {
   GLint max_array_layers = 0;
   GetFunctions().GetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &max_array_layers);
   max_texture_depth_ = uint32_t(std::max({max_3d_size, max_array_layers, 1}));
+  if (const char* max_decoded = getenv("GLES_MAX_TEXTURE_SIZE")) {
+    max_decoded_texture_size_ = uint32_t(std::max(atoi(max_decoded), 0));
+    if (max_decoded_texture_size_) {
+      REXGPU_INFO("GLES texture cache: capping decoded RGBA8 textures to {} px",
+                  max_decoded_texture_size_);
+    }
+  }
   REXGPU_INFO("GLES texture cache: max 2D {}x{}, max layers {}", max_texture_width_,
               max_texture_height_, max_texture_depth_);
   return true;
 }
 
 void GlesTextureCache::Shutdown() {
+  pending_gpu_resolved_ = {};
   for (const auto& sampler_pair : samplers_) {
     GetFunctions().DeleteSamplers(1, &sampler_pair.second);
   }
@@ -177,6 +185,7 @@ void GlesTextureCache::Shutdown() {
 
 void GlesTextureCache::ClearCache() {
   TextureCache::ClearCache();
+  pending_gpu_resolved_ = {};
   // Render targets may have been resolved into texture memory, so all host
   // copies must be reloaded from guest memory.
 }
@@ -296,38 +305,64 @@ bool GlesTextureCache::IsSwapTextureRange(uint32_t address, uint32_t width, uint
          key.GetHeight() == height && key.format == format;
 }
 
-bool GlesTextureCache::UpdateSwapTextureFromGpuResolved(uint32_t address, uint32_t width,
-                                                        uint32_t height,
-                                                        xenos::TextureFormat format,
-                                                        GLuint source_fbo) {
-  if (!IsSwapTextureRange(address, width, height, format) || !source_fbo || !width || !height) {
+bool GlesTextureCache::HasSwapTextureEntry(uint32_t address, uint32_t width, uint32_t height,
+                                           xenos::TextureFormat format) const {
+  if (!IsSwapTextureRange(address, width, height, format)) {
     return false;
   }
   const auto& regs = register_file();
   xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
   TextureKey key;
   BindingInfoFromFetchConstant(fetch, key, nullptr);
+  return key.is_valid && HasTexture(key);
+}
+
+void GlesTextureCache::SetPendingGpuResolvedSwapSource(uint32_t address, uint32_t width,
+                                                       uint32_t height,
+                                                       xenos::TextureFormat format,
+                                                       GLuint source_fbo) {
+  pending_gpu_resolved_ = {};
+  if (!source_fbo || !width || !height) {
+    return;
+  }
+  pending_gpu_resolved_.source_fbo = source_fbo;
+  pending_gpu_resolved_.address = address;
+  pending_gpu_resolved_.width = width;
+  pending_gpu_resolved_.height = height;
+  pending_gpu_resolved_.format = format;
+  pending_gpu_resolved_.valid = true;
+}
+
+bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
+                                                     const GpuResolvedSwapSource& source) {
+  if (!source.valid || !source.source_fbo || !source.width || !source.height) {
+    return false;
+  }
   auto& gl = GetFunctions();
   GLint prev_active_tex = GL_TEXTURE0;
   gl.GetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
-  GlesTexture* texture = static_cast<GlesTexture*>(FindOrCreateTexture(key));
-  if (!texture || !texture->EnsureCreated()) {
+  GLboolean prev_scissor_enabled = gl.IsEnabled(GL_SCISSOR_TEST);
+  GLint prev_scissor_box[4] = {};
+  gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, prev_scissor_box);
+  GLint prev_color_mask[4] = {};
+  gl.GetIntegerv(0x0C23 /* GL_COLOR_WRITEMASK */, prev_color_mask);
+
+  const bool created = texture.EnsureCreated();
+  if (!created) {
     gl.ActiveTexture(GLenum(prev_active_tex));
     return false;
   }
-  // EnsureCreated only creates the GL object; the swap texture needs level 0
-  // storage before it can be attached to a framebuffer for the blit.
-  if ((texture->uploaded_level_mask() & 1u) == 0) {
+  if ((texture.uploaded_level_mask() & 1u) == 0) {
     gl.ActiveTexture(GLenum(GL_TEXTURE0 + kScratchTextureUnit));
-    gl.BindTexture(texture->target(), texture->name());
+    gl.BindTexture(texture.target(), texture.name());
     bool allocated = false;
-    if (texture->target() == GL_TEXTURE_2D_ARRAY) {
-      gl.TexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, GLsizei(width), GLsizei(height), 1, 0,
-                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    if (texture.target() == GL_TEXTURE_2D_ARRAY) {
+      gl.TexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, GLsizei(source.width),
+                    GLsizei(source.height), 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
       allocated = true;
-    } else if (texture->target() == GL_TEXTURE_2D) {
-      gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(width), GLsizei(height), 0, GL_RGBA,
-                    GL_UNSIGNED_BYTE, nullptr);
+    } else if (texture.target() == GL_TEXTURE_2D) {
+      gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(source.width), GLsizei(source.height), 0,
+                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
       allocated = true;
     }
     if (!allocated || gl.GetError() != GL_NO_ERROR) {
@@ -345,11 +380,11 @@ bool GlesTextureCache::UpdateSwapTextureFromGpuResolved(uint32_t address, uint32
     }
   }
   gl.BindFramebuffer(GL_FRAMEBUFFER, swap_blit_framebuffer_);
-  if (texture->target() == GL_TEXTURE_2D_ARRAY) {
-    gl.FramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture->name(), 0, 0);
+  if (texture.target() == GL_TEXTURE_2D_ARRAY) {
+    gl.FramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture.name(), 0, 0);
   } else {
-    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture->target(),
-                            texture->name(), 0);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture.target(),
+                            texture.name(), 0);
   }
   if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
     static bool logged = false;
@@ -361,20 +396,56 @@ bool GlesTextureCache::UpdateSwapTextureFromGpuResolved(uint32_t address, uint32
     gl.ActiveTexture(GLenum(prev_active_tex));
     return false;
   }
-  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, source_fbo);
+  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, source.source_fbo);
   gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, swap_blit_framebuffer_);
   gl.Disable(GL_SCISSOR_TEST);
   gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  gl.BlitFramebuffer(0, 0, GLint(width), GLint(height), 0, 0, GLint(width), GLint(height),
-                     GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  gl.BlitFramebuffer(0, 0, GLint(source.width), GLint(source.height), 0, 0, GLint(source.width),
+                     GLint(source.height), GL_COLOR_BUFFER_BIT, GL_NEAREST);
   gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
   gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  gl.ColorMask(GLboolean(prev_color_mask[0]), GLboolean(prev_color_mask[1]),
+               GLboolean(prev_color_mask[2]), GLboolean(prev_color_mask[3]));
+  gl.Scissor(prev_scissor_box[0], prev_scissor_box[1], prev_scissor_box[2], prev_scissor_box[3]);
+  if (prev_scissor_enabled) {
+    gl.Enable(GL_SCISSOR_TEST);
+  } else {
+    gl.Disable(GL_SCISSOR_TEST);
+  }
   gl.ActiveTexture(GLenum(prev_active_tex));
 
-  texture->SetUploadedLevelCount(1);
-  texture->MarkLevelUploaded(0);
-  texture->SetHostMemoryUsageFromCache(uint64_t(width) * height * 4);
+  texture.SetUploadedLevelCount(1);
+  texture.MarkLevelUploaded(0);
+  texture.SetHostMemoryUsageFromCache(uint64_t(source.width) * source.height * 4);
+  return true;
+}
+
+bool GlesTextureCache::UpdateSwapTextureFromGpuResolved(uint32_t address, uint32_t width,
+                                                        uint32_t height,
+                                                        xenos::TextureFormat format,
+                                                        GLuint source_fbo) {
+  if (!IsSwapTextureRange(address, width, height, format) || !source_fbo || !width || !height) {
+    return false;
+  }
+  const auto& regs = register_file();
+  xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
+  TextureKey key;
+  BindingInfoFromFetchConstant(fetch, key, nullptr);
+  GlesTexture* texture = static_cast<GlesTexture*>(FindOrCreateTexture(key));
+  if (!texture) {
+    return false;
+  }
+  GpuResolvedSwapSource source;
+  source.source_fbo = source_fbo;
+  source.address = address;
+  source.width = width;
+  source.height = height;
+  source.format = format;
+  source.valid = true;
+  if (!MaterializeGpuResolvedTexture(*texture, source)) {
+    return false;
+  }
   texture->MarkAsUsed();
   MakeTextureUpToDateAndWatch(*texture);
   return true;
@@ -523,9 +594,9 @@ bool GlesTextureCache::DecodeLevel(GlesTexture& texture, const HostFormat& host_
   const texture_util::TextureGuestLayout::Level& level_layout =
       level == 0 ? layout.base : layout.mips[stored_level];
 
-  width_out = std::max(key.GetWidth() >> level, 1u);
-  height_out = std::max(key.GetHeight() >> level, 1u);
-  uint32_t depth_or_array_size = std::max(key.GetDepthOrArraySize() >> level, 1u);
+  const uint32_t source_width = std::max(key.GetWidth() >> level, 1u);
+  const uint32_t source_height = std::max(key.GetHeight() >> level, 1u);
+  const uint32_t source_depth_or_array_size = std::max(key.GetDepthOrArraySize() >> level, 1u);
 
   const FormatInfo* format_info = FormatInfo::Get(key.format);
   const uint32_t bytes_per_block = format_info->bytes_per_block();
@@ -547,6 +618,21 @@ bool GlesTextureCache::DecodeLevel(GlesTexture& texture, const HostFormat& host_
       key.format == xenos::TextureFormat::k_8_8_8_8_A ||
       key.format == xenos::TextureFormat::k_8_8_8_8_AS_16_16_16_16 ||
       key.format == xenos::TextureFormat::k_8_8_8_8_GAMMA_EDRAM;
+  // Optional degradation: nearest-downsample large single-mip RGBA8 textures
+  // at decode time (the shaders sample by normalised coordinates). This skips
+  // decoding three quarters (2x) or fifteen sixteenths (4x) of the guest
+  // pixels and shrinks uploads/VRAM accordingly.
+  uint32_t downscale = 1;
+  if (is_rgba8 && max_decoded_texture_size_ && key.mip_max_level == 0) {
+    const uint32_t max_dim = std::max(source_width, source_height);
+    while ((max_dim + downscale - 1) / downscale > max_decoded_texture_size_ &&
+           downscale < 16) {
+      downscale <<= 1;
+    }
+  }
+  width_out = std::max(source_width / downscale, 1u);
+  height_out = std::max(source_height / downscale, 1u);
+  const uint32_t depth_or_array_size = source_depth_or_array_size;
   const uint32_t array_size = is_cube ? 6 : (is_3d ? 1 : depth_or_array_size);
   const uint32_t depth = is_3d ? depth_or_array_size : 1;
   const uint32_t layer_count = is_cube ? 6 : array_size;
@@ -578,15 +664,21 @@ bool GlesTextureCache::DecodeLevel(GlesTexture& texture, const HostFormat& host_
         uint8_t* dest_row = data_out.data() +
                             ((size_t(layer) * depth + z) * height_out + y) * width_out *
                                 host_format.bytes_per_pixel;
+        const uint32_t source_y =
+            downscale > 1 ? std::min(y * downscale + downscale / 2, source_height - 1) : y;
         for (uint32_t x = 0; x < width_out; ++x) {
+          const uint32_t source_x =
+              downscale > 1 ? std::min(x * downscale + downscale / 2, source_width - 1) : x;
           uint32_t guest_offset;
           if (tiled) {
             guest_offset = is_3d
                                ? uint32_t(texture_util::GetTiledOffset3D(
-                                     int32_t(x), int32_t(y), int32_t(z), pitch_blocks,
-                                     level_layout.z_slice_stride_block_rows, bytes_per_block_log2))
+                                     int32_t(source_x), int32_t(source_y), int32_t(z),
+                                     pitch_blocks, level_layout.z_slice_stride_block_rows,
+                                     bytes_per_block_log2))
                                : uint32_t(texture_util::GetTiledOffset2D(
-                                     int32_t(x), int32_t(y), pitch_blocks, bytes_per_block_log2));
+                                     int32_t(source_x), int32_t(source_y), pitch_blocks,
+                                     bytes_per_block_log2));
             if (!is_3d) {
               guest_offset += slice * level_layout.array_slice_stride_bytes +
                               (z * level_layout.z_slice_stride_block_rows *
@@ -596,7 +688,8 @@ bool GlesTextureCache::DecodeLevel(GlesTexture& texture, const HostFormat& host_
             guest_offset = (slice * level_layout.array_slice_stride_bytes +
                             z * level_layout.z_slice_stride_block_rows *
                                 level_layout.row_pitch_bytes +
-                            y * level_layout.row_pitch_bytes + x * bytes_per_block);
+                            source_y * level_layout.row_pitch_bytes +
+                            source_x * bytes_per_block);
           }
           const uint8_t* source = guest_memory + guest_offset;
           uint8_t* dest = dest_row + size_t(x) * host_format.bytes_per_pixel;
@@ -712,6 +805,25 @@ bool GlesTextureCache::DecodeLevel(GlesTexture& texture, const HostFormat& host_
 
 bool GlesTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                              bool load_mips) {
+  GlesTexture& gles_texture = static_cast<GlesTexture&>(texture);
+  const TextureKey& key = gles_texture.key();
+  // Lazy materialisation of the swap texture from the GPU-resolved image: if it
+  // was presented directly without being copied into a texture cache entry and
+  // a guest draw now samples the swap texture, blit the resolved image into the
+  // cache texture instead of CPU-decoding stale guest memory.
+  if (load_base && !load_mips && pending_gpu_resolved_.valid &&
+      key.dimension == xenos::DataDimension::k2DOrStacked && !key.scaled_resolve &&
+      key.mip_max_level == 0 && key.endianness == xenos::Endian::kNone &&
+      key.GetDepthOrArraySize() == 1 &&
+      (key.base_page << 12) == pending_gpu_resolved_.address &&
+      key.GetWidth() == pending_gpu_resolved_.width &&
+      key.GetHeight() == pending_gpu_resolved_.height &&
+      key.format == pending_gpu_resolved_.format) {
+    if (MaterializeGpuResolvedTexture(gles_texture, pending_gpu_resolved_)) {
+      gles_texture.LogAction("Loaded (GPU resolve)");
+      return true;
+    }
+  }
   const std::chrono::steady_clock::time_point load_start =
       std::chrono::steady_clock::now();
   struct LoadTimer {
@@ -722,8 +834,6 @@ bool GlesTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, b
       ++g_texture_load_count;
     }
   } load_timer{load_start};
-  GlesTexture& gles_texture = static_cast<GlesTexture&>(texture);
-  const TextureKey& key = gles_texture.key();
   if (getenv("GLES_LOG_TEXTURES")) {
     static uint32_t logged_textures = 0;
     if (logged_textures < 200) {
