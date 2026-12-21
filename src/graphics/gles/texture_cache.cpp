@@ -171,7 +171,7 @@ bool GlesTextureCache::Initialize() {
 }
 
 void GlesTextureCache::Shutdown() {
-  pending_gpu_resolved_ = {};
+  gpu_resolved_images_.clear();
   for (const auto& sampler_pair : samplers_) {
     GetFunctions().DeleteSamplers(1, &sampler_pair.second);
   }
@@ -185,7 +185,7 @@ void GlesTextureCache::Shutdown() {
 
 void GlesTextureCache::ClearCache() {
   TextureCache::ClearCache();
-  pending_gpu_resolved_ = {};
+  gpu_resolved_images_.clear();
   // Render targets may have been resolved into texture memory, so all host
   // copies must be reloaded from guest memory.
 }
@@ -325,24 +325,69 @@ bool GlesTextureCache::HasSwapTextureEntry(uint32_t address, uint32_t width, uin
   return key.is_valid && HasTexture(key);
 }
 
-void GlesTextureCache::SetPendingGpuResolvedSwapSource(uint32_t address, uint32_t width,
-                                                       uint32_t height,
-                                                       xenos::TextureFormat format,
-                                                       GLuint source_fbo) {
-  pending_gpu_resolved_ = {};
-  if (!source_fbo || !width || !height) {
+void GlesTextureCache::RegisterGpuResolvedImage(uint32_t address, uint32_t width,
+                                               uint32_t height, xenos::TextureFormat format,
+                                               uint32_t endianness, GLenum internal_format,
+                                               GLuint source_fbo, GLuint source_texture) {
+  if (!source_fbo || !source_texture || !width || !height) {
     return;
   }
-  pending_gpu_resolved_.source_fbo = source_fbo;
-  pending_gpu_resolved_.address = address;
-  pending_gpu_resolved_.width = width;
-  pending_gpu_resolved_.height = height;
-  pending_gpu_resolved_.format = format;
-  pending_gpu_resolved_.valid = true;
+  for (GpuResolvedImage& image : gpu_resolved_images_) {
+    if (image.address == address && image.width == width && image.height == height &&
+        image.format == format) {
+      image.source_fbo = source_fbo;
+      image.source_texture = source_texture;
+      image.internal_format = internal_format;
+      image.endianness = endianness;
+      image.valid = true;
+      return;
+    }
+  }
+  GpuResolvedImage image;
+  image.source_fbo = source_fbo;
+  image.source_texture = source_texture;
+  image.internal_format = internal_format;
+  image.address = address;
+  image.width = width;
+  image.height = height;
+  image.format = format;
+  image.endianness = endianness;
+  image.valid = true;
+  gpu_resolved_images_.emplace_back(image);
+}
+
+bool GlesTextureCache::FindGpuResolvedImage(uint32_t address, uint32_t width, uint32_t height,
+                                            xenos::TextureFormat format, uint32_t endianness,
+                                            GpuResolvedImage& out) const {
+  for (const GpuResolvedImage& image : gpu_resolved_images_) {
+    if (image.valid && image.address == address && image.width == width &&
+        image.height == height && image.format == format && image.endianness == endianness) {
+      out = image;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GlesTextureCache::FindSwapGpuResolvedImage(GpuResolvedImage& out) const {
+  for (const GpuResolvedImage& image : gpu_resolved_images_) {
+    if (image.valid && IsSwapTextureRange(image.address, image.width, image.height,
+                                          image.format)) {
+      const auto& regs = register_file();
+      xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
+      TextureKey key;
+      BindingInfoFromFetchConstant(fetch, key, nullptr);
+      if (uint32_t(key.endianness) == image.endianness) {
+        out = image;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
-                                                     const GpuResolvedSwapSource& source) {
+                                                     const GpuResolvedImage& source) {
   if (!source.valid || !source.source_fbo || !source.width || !source.height) {
     return false;
   }
@@ -354,6 +399,13 @@ bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
   gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, prev_scissor_box);
   GLint prev_color_mask[4] = {};
   gl.GetIntegerv(0x0C23 /* GL_COLOR_WRITEMASK */, prev_color_mask);
+  GLint prev_framebuffer = 0;
+  gl.GetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &prev_framebuffer);
+
+  const bool float_format = source.internal_format == GL_RG16F;
+  const GLenum internal_format = float_format ? GL_RG16F : GL_RGBA8;
+  const GLenum upload_format = float_format ? GL_RG : GL_RGBA;
+  const GLenum upload_type = float_format ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
 
   const bool created = texture.EnsureCreated();
   if (!created) {
@@ -365,16 +417,16 @@ bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
     gl.BindTexture(texture.target(), texture.name());
     bool allocated = false;
     if (texture.target() == GL_TEXTURE_2D_ARRAY) {
-      gl.TexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, GLsizei(source.width),
-                    GLsizei(source.height), 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      gl.TexImage3D(GL_TEXTURE_2D_ARRAY, 0, internal_format, GLsizei(source.width),
+                    GLsizei(source.height), 1, 0, upload_format, upload_type, nullptr);
       allocated = true;
     } else if (texture.target() == GL_TEXTURE_2D) {
-      gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(source.width), GLsizei(source.height), 0,
-                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      gl.TexImage2D(GL_TEXTURE_2D, 0, internal_format, GLsizei(source.width),
+                    GLsizei(source.height), 0, upload_format, upload_type, nullptr);
       allocated = true;
     }
     if (!allocated || gl.GetError() != GL_NO_ERROR) {
-      REXGPU_ERROR("GLES texture cache: failed to allocate the GPU-resolved swap texture");
+      REXGPU_ERROR("GLES texture cache: failed to allocate the GPU-resolved texture");
       gl.ActiveTexture(GLenum(prev_active_tex));
       return false;
     }
@@ -398,11 +450,13 @@ bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
     static bool logged = false;
     if (!logged) {
       logged = true;
-      REXGPU_WARN("GLES texture cache: GPU-resolved swap destination framebuffer is incomplete");
+      REXGPU_WARN("GLES texture cache: GPU-resolved destination framebuffer is incomplete");
     }
-    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_framebuffer));
     gl.ActiveTexture(GLenum(prev_active_tex));
     return false;
+  }
+  while (gl.GetError() != GL_NO_ERROR) {
   }
   gl.BindFramebuffer(GL_READ_FRAMEBUFFER, source.source_fbo);
   gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, swap_blit_framebuffer_);
@@ -410,9 +464,8 @@ bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
   gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   gl.BlitFramebuffer(0, 0, GLint(source.width), GLint(source.height), 0, 0, GLint(source.width),
                      GLint(source.height), GL_COLOR_BUFFER_BIT, GL_NEAREST);
-  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-  gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  const GLenum blit_error = gl.GetError();
+  gl.BindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_framebuffer));
   gl.ColorMask(GLboolean(prev_color_mask[0]), GLboolean(prev_color_mask[1]),
                GLboolean(prev_color_mask[2]), GLboolean(prev_color_mask[3]));
   gl.Scissor(prev_scissor_box[0], prev_scissor_box[1], prev_scissor_box[2], prev_scissor_box[3]);
@@ -422,6 +475,15 @@ bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
     gl.Disable(GL_SCISSOR_TEST);
   }
   gl.ActiveTexture(GLenum(prev_active_tex));
+  if (blit_error != GL_NO_ERROR) {
+    static bool logged_blit = false;
+    if (!logged_blit) {
+      logged_blit = true;
+      REXGPU_WARN("GLES texture cache: GPU-resolved materialize blit failed (0x{:X}) for {}x{}",
+                  uint32_t(blit_error), source.width, source.height);
+    }
+    return false;
+  }
 
   texture.SetUploadedLevelCount(1);
   texture.MarkLevelUploaded(0);
@@ -445,12 +507,15 @@ bool GlesTextureCache::UpdateSwapTextureFromGpuResolved(uint32_t address, uint32
   if (!texture) {
     return false;
   }
-  GpuResolvedSwapSource source;
+  GpuResolvedImage source;
   source.source_fbo = source_fbo;
   source.address = address;
   source.width = width;
   source.height = height;
   source.format = format;
+  source.internal_format =
+      format == xenos::TextureFormat::k_16_16_FLOAT ? GL_RG16F : GL_RGBA8;
+  source.endianness = uint32_t(key.endianness);
   source.valid = true;
   if (!MaterializeGpuResolvedTexture(*texture, source)) {
     return false;
@@ -478,6 +543,7 @@ bool GlesTextureCache::IsSupportedTextureFormat(xenos::TextureFormat format) con
     case xenos::TextureFormat::k_16:
     case xenos::TextureFormat::k_16_16:
     case xenos::TextureFormat::k_16_16_16_16:
+    case xenos::TextureFormat::k_16_16_FLOAT:
       return true;
     default:
       return false;
@@ -488,6 +554,18 @@ bool GlesTextureCache::GetHostFormat(xenos::TextureFormat format,
                                      HostFormat& host_format_out) const {
   if (!IsSupportedTextureFormat(format)) {
     return false;
+  }
+  if (format == xenos::TextureFormat::k_16_16_FLOAT) {
+    // k_16_16_FLOAT is a two-channel half-float format (R low 16 bits, G high
+    // 16 bits in the guest texel). Keep the half-float values in a real
+    // RG16F host texture so HDR effects (resolved from k_16_16_FLOAT render
+    // targets) sample the exact values.
+    host_format_out.internal_format = GL_RG16F;
+    host_format_out.format = GL_RG;
+    host_format_out.type = GL_HALF_FLOAT;
+    host_format_out.bytes_per_pixel = 4;
+    host_format_out.host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG;
+    return true;
   }
   host_format_out.internal_format = GL_RGBA8;
   host_format_out.format = GL_RGBA;
@@ -800,6 +878,12 @@ bool GlesTextureCache::DecodeLevel(GlesTexture& texture, const HostFormat& host_
                 dest[i] = uint8_t(xenos::GpuSwap(value[i], key.endianness) >> 8);
               }
             } break;
+            case xenos::TextureFormat::k_16_16_FLOAT: {
+              uint32_t value;
+              std::memcpy(&value, source, 4);
+              value = xenos::GpuSwap(value, key.endianness);
+              std::memcpy(dest, &value, 4);
+            } break;
             default:
               return false;
           }
@@ -816,19 +900,16 @@ bool GlesTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, b
                                                              bool load_mips) {
   GlesTexture& gles_texture = static_cast<GlesTexture&>(texture);
   const TextureKey& key = gles_texture.key();
-  // Lazy materialisation of the swap texture from the GPU-resolved image: if it
-  // was presented directly without being copied into a texture cache entry and
-  // a guest draw now samples the swap texture, blit the resolved image into the
-  // cache texture instead of CPU-decoding stale guest memory.
-  if (load_base && !load_mips && pending_gpu_resolved_.valid &&
-      key.dimension == xenos::DataDimension::k2DOrStacked && !key.scaled_resolve &&
-      key.mip_max_level == 0 && key.endianness == xenos::Endian::kNone &&
-      key.GetDepthOrArraySize() == 1 &&
-      (key.base_page << 12) == pending_gpu_resolved_.address &&
-      key.GetWidth() == pending_gpu_resolved_.width &&
-      key.GetHeight() == pending_gpu_resolved_.height &&
-      key.format == pending_gpu_resolved_.format) {
-    if (MaterializeGpuResolvedTexture(gles_texture, pending_gpu_resolved_)) {
+  // Lazy materialisation of a GPU-resolved texture: if the resolve stayed on
+  // the GPU (swap image or intermediate texture sampled by subsequent draws),
+  // blit the resolved image into the cache texture instead of CPU-decoding
+  // guest memory that was never written.
+  if (load_base && !load_mips && key.dimension == xenos::DataDimension::k2DOrStacked &&
+      !key.scaled_resolve && key.mip_max_level == 0 && key.GetDepthOrArraySize() == 1) {
+    GpuResolvedImage resolved;
+    if (FindGpuResolvedImage(key.base_page << 12, key.GetWidth(), key.GetHeight(), key.format,
+                             uint32_t(key.endianness), resolved) &&
+        MaterializeGpuResolvedTexture(gles_texture, resolved)) {
       gles_texture.LogAction("Loaded (GPU resolve)");
       return true;
     }

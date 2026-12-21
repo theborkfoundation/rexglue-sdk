@@ -17,8 +17,8 @@ namespace rex::graphics::gles {
 
 // Texture units used by the GLES backend.
 //
-// Guest texture samplers are assigned units 0..kGuestTextureUnitCount-1 (this
-// game uses up to 4 samplers in one pixel shader); vertex memory (index and
+// Guest texture samplers are assigned units 0..kGuestTextureUnitCount-1 (FF1
+// uses up to 4, Feeding Frenzy 2 shaders use up to 8); vertex memory (index and
 // vertex fetch) textures start at kMemoryUnitFloor. The ranges must not overlap:
 // ANGLE's Metal backend resolves a single texture per unit, and a texture of
 // another target left on a unit makes the unit "unloadable" - it is replaced
@@ -28,7 +28,7 @@ namespace rex::graphics::gles {
 // shader ever samples, so they can't leave a stray binding on a sampled unit.
 // Everything also has to stay below GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS (at least
 // 16) because the memory textures are sampled from the vertex shader.
-inline constexpr uint32_t kGuestTextureUnitCount = 4;
+inline constexpr uint32_t kGuestTextureUnitCount = 8;
 inline constexpr uint32_t kMemoryUnitFloor = kGuestTextureUnitCount;
 inline constexpr uint32_t kVertexMemoryUnitCount = 4;
 inline constexpr uint32_t kScratchTextureUnit = 12;

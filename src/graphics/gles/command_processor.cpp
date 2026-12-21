@@ -3200,47 +3200,28 @@ void GlesCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuf
   xenos::TextureFormat swap_format = xenos::TextureFormat::k_8_8_8_8;
   GLuint swap_texture = 0;
   GLenum swap_target = GL_TEXTURE_2D_ARRAY;
-  if (texture_cache_ && render_target_cache_ && render_target_cache_->has_gpu_resolved_image()) {
-    const uint32_t resolved_address = render_target_cache_->gpu_resolved_address();
-    const uint32_t resolved_width = render_target_cache_->gpu_resolved_width();
-    const uint32_t resolved_height = render_target_cache_->gpu_resolved_height();
-    const xenos::TextureFormat resolved_format = render_target_cache_->gpu_resolved_format();
-    if (texture_cache_->IsSwapTextureRange(resolved_address, resolved_width, resolved_height,
-                                           resolved_format)) {
-      texture_cache_->SetPendingGpuResolvedSwapSource(
-          resolved_address, resolved_width, resolved_height, resolved_format,
-          render_target_cache_->gpu_resolved_framebuffer());
-      if (!texture_cache_->HasSwapTextureEntry(resolved_address, resolved_width, resolved_height,
-                                               resolved_format)) {
+  if (texture_cache_) {
+    GlesTextureCache::GpuResolvedImage resolved;
+    if (texture_cache_->FindSwapGpuResolvedImage(resolved)) {
+      if (!texture_cache_->HasSwapTextureEntry(resolved.address, resolved.width,
+                                               resolved.height, resolved.format)) {
         // Present straight from the linear GPU-resolved texture. The texture
         // cache entry is only materialised lazily if a guest draw samples it.
-        swap_texture = render_target_cache_->gpu_resolved_texture();
+        swap_texture = resolved.source_texture;
         swap_target = GL_TEXTURE_2D;
-        swap_width = resolved_width;
-        swap_height = resolved_height;
-        swap_format = resolved_format;
+        swap_width = resolved.width;
+        swap_height = resolved.height;
+        swap_format = resolved.format;
+      } else if (!texture_cache_->UpdateSwapTextureFromGpuResolved(
+                     resolved.address, resolved.width, resolved.height, resolved.format,
+                     resolved.source_fbo)) {
+        swap_texture = resolved.source_texture;
+        swap_target = GL_TEXTURE_2D;
+        swap_width = resolved.width;
+        swap_height = resolved.height;
+        swap_format = resolved.format;
       }
     }
-    if (!swap_texture &&
-        !texture_cache_->UpdateSwapTextureFromGpuResolved(
-            resolved_address, resolved_width, resolved_height, resolved_format,
-            render_target_cache_->gpu_resolved_framebuffer())) {
-      if (render_target_cache_->gpu_resolved_texture()) {
-        static bool logged = false;
-        if (!logged) {
-          logged = true;
-          REXGPU_WARN(
-              "GLES: GPU-resolved image does not match the swap fetch constant; presenting it "
-              "directly");
-        }
-        swap_texture = render_target_cache_->gpu_resolved_texture();
-        swap_target = GL_TEXTURE_2D;
-        swap_width = resolved_width;
-        swap_height = resolved_height;
-        swap_format = resolved_format;
-      }
-    }
-    render_target_cache_->ConsumeGpuResolvedImage();
   }
   if (!swap_texture && texture_cache_) {
     swap_texture = texture_cache_->RequestSwapTexture(swap_width, swap_height, swap_format);

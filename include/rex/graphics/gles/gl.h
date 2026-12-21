@@ -87,6 +87,7 @@ constexpr GLenum GL_UNSIGNED_BYTE = 0x1401;
 constexpr GLenum GL_UNSIGNED_SHORT = 0x1403;
 constexpr GLenum GL_UNSIGNED_INT = 0x1405;
 constexpr GLenum GL_FLOAT = 0x1406;
+constexpr GLenum GL_HALF_FLOAT = 0x140B;
 constexpr GLenum GL_DEPTH_COMPONENT = 0x1902;
 constexpr GLenum GL_ALPHA = 0x1906;
 constexpr GLenum GL_RGB = 0x1907;

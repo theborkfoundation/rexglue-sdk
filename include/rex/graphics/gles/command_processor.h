@@ -209,7 +209,7 @@ class GlesCommandProcessor final : public CommandProcessor {
       bool sampler_valid = false;
       GLuint sampler = 0;
     };
-    TextureUnitCache texture_units[4];
+    TextureUnitCache texture_units[kGuestTextureUnitCount];
     void Invalidate() { *this = GlStateCache{}; }
   } gl_state_;
   // Binding 0 - system constants, 1 - vertex float constants, 2 - pixel float
