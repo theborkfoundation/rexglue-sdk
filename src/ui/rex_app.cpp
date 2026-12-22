@@ -477,7 +477,16 @@ void ReXApp::LaunchModule() {
       OnGuestThreadExit(main_thread.get());
       REXLOG_INFO("Execution complete");
       if (!shutting_down_.load(std::memory_order_acquire)) {
-        app_context().CallInUIThread([this]() { app_context().QuitFromUIThread(); });
+        app_context().CallInUIThread([this]() {
+          // Close through the normal window-close path so OnClosing runs and
+          // hard-exits, instead of letting RunMainMessageLoop fall into
+          // OnDestroy teardown while guest/GPU threads are still unwinding.
+          if (window_) {
+            window_->RequestClose();
+          } else {
+            app_context().QuitFromUIThread();
+          }
+        });
       }
     });
   });

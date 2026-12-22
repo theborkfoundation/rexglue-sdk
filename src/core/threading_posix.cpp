@@ -331,6 +331,13 @@ class PosixConditionBase {
       }
     }
     if (executed) {
+      // A Thread wait's post_execution() joins the guest thread, which needs
+      // mutex_ in ThreadStartRoutine to publish its exit status. Release the
+      // mutex first so wait + thread exit can't deadlock. State-consuming
+      // conditions (event/semaphore/mutant/timer) still post while locked.
+      if (!post_execution_requires_lock()) {
+        lock.unlock();
+      }
       post_execution();
       return WaitResult::kSuccess;
     } else {
@@ -413,10 +420,26 @@ class PosixConditionBase {
 
       if (condition_met) {
         if (wait_all) {
+          // Run locked post-steps first, then drop the wait locks before any
+          // blocking post-step (Thread join).
+          std::vector<size_t> deferred;
           for (size_t i = 0; i < handles.size(); ++i) {
-            handles[i]->post_execution();
+            if (handles[i]->post_execution_requires_lock()) {
+              handles[i]->post_execution();
+            } else {
+              deferred.push_back(i);
+            }
+          }
+          if (!deferred.empty()) {
+            locks.clear();
+            for (size_t i : deferred) {
+              handles[i]->post_execution();
+            }
           }
         } else {
+          if (!handles[first_signaled]->post_execution_requires_lock()) {
+            locks.clear();
+          }
           handles[first_signaled]->post_execution();
         }
         return std::make_pair(WaitResult::kSuccess, first_signaled);
@@ -453,6 +476,9 @@ class PosixConditionBase {
  protected:
   inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
+  // Whether post_execution() must run with mutex_ held. Thread handles return
+  // false because joining the exited thread requires releasing the wait mutex.
+  inline virtual bool post_execution_requires_lock() const { return true; }
   std::condition_variable cond_;
   std::mutex mutex_;
 };
@@ -1038,6 +1064,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
  private:
   static void* ThreadStartRoutine(void* parameter);
   inline bool signaled() const override { return signaled_; }
+  inline bool post_execution_requires_lock() const override { return false; }
   inline void post_execution() override {
     if (thread_) {
       pthread_join(thread_, nullptr);
