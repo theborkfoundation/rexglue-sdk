@@ -98,9 +98,22 @@ GlesTextureCache::GlesTexture::GlesTexture(TextureCache& texture_cache, const Te
     : Texture(texture_cache, key), target_(target) {}
 
 GlesTextureCache::GlesTexture::~GlesTexture() {
-  if (name_) {
+  if (name_ && owns_name_) {
     GetFunctions().DeleteTextures(1, &name_);
   }
+}
+
+void GlesTextureCache::GlesTexture::AttachResolvedTexture(GLuint name, uint32_t width,
+                                                          uint32_t height) {
+  if (name_ && owns_name_ && name_ != name) {
+    GetFunctions().DeleteTextures(1, &name_);
+  }
+  name_ = name;
+  owns_name_ = false;
+  base_width_ = width;
+  base_height_ = height;
+  uploaded_level_mask_ = 1u;
+  SetUploadedLevelCount(1);
 }
 
 bool GlesTextureCache::GlesTexture::EnsureCreated() {
@@ -112,6 +125,7 @@ bool GlesTextureCache::GlesTexture::EnsureCreated() {
     REXGPU_ERROR("GLES texture cache: glGenTextures failed");
     return false;
   }
+  owns_name_ = true;
   // Bind on the scratch unit, never on one a shader samples: a texture of
   // another target left on a sampled unit makes ANGLE resolve that unit to the
   // zero texture.
@@ -176,10 +190,6 @@ void GlesTextureCache::Shutdown() {
     GetFunctions().DeleteSamplers(1, &sampler_pair.second);
   }
   samplers_.clear();
-  if (swap_blit_framebuffer_) {
-    GetFunctions().DeleteFramebuffers(1, &swap_blit_framebuffer_);
-    swap_blit_framebuffer_ = 0;
-  }
   DestroyAllTextures(true);
 }
 
@@ -313,24 +323,19 @@ bool GlesTextureCache::IsSwapTextureRange(uint32_t address, uint32_t width, uint
          key.GetHeight() == height && key.format == format;
 }
 
-bool GlesTextureCache::HasSwapTextureEntry(uint32_t address, uint32_t width, uint32_t height,
-                                           xenos::TextureFormat format) const {
-  if (!IsSwapTextureRange(address, width, height, format)) {
-    return false;
-  }
-  const auto& regs = register_file();
-  xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
-  TextureKey key;
-  BindingInfoFromFetchConstant(fetch, key, nullptr);
-  return key.is_valid && HasTexture(key);
-}
-
 void GlesTextureCache::RegisterGpuResolvedImage(uint32_t address, uint32_t width,
                                                uint32_t height, xenos::TextureFormat format,
                                                uint32_t endianness, GLenum internal_format,
-                                               GLuint source_fbo, GLuint source_texture) {
+                                               GLuint source_fbo, GLuint source_texture,
+                                               uint32_t texture_width, uint32_t texture_height) {
   if (!source_fbo || !source_texture || !width || !height) {
     return;
+  }
+  if (!texture_width) {
+    texture_width = width;
+  }
+  if (!texture_height) {
+    texture_height = height;
   }
   for (GpuResolvedImage& image : gpu_resolved_images_) {
     if (image.address == address && image.width == width && image.height == height &&
@@ -339,6 +344,8 @@ void GlesTextureCache::RegisterGpuResolvedImage(uint32_t address, uint32_t width
       image.source_texture = source_texture;
       image.internal_format = internal_format;
       image.endianness = endianness;
+      image.texture_width = texture_width;
+      image.texture_height = texture_height;
       image.valid = true;
       return;
     }
@@ -350,6 +357,8 @@ void GlesTextureCache::RegisterGpuResolvedImage(uint32_t address, uint32_t width
   image.address = address;
   image.width = width;
   image.height = height;
+  image.texture_width = texture_width;
+  image.texture_height = texture_height;
   image.format = format;
   image.endianness = endianness;
   image.valid = true;
@@ -386,142 +395,22 @@ bool GlesTextureCache::FindSwapGpuResolvedImage(GpuResolvedImage& out) const {
   return false;
 }
 
-bool GlesTextureCache::MaterializeGpuResolvedTexture(GlesTexture& texture,
+bool GlesTextureCache::AttachGpuResolvedTexture(GlesTexture& texture,
                                                      const GpuResolvedImage& source) {
-  if (!source.valid || !source.source_fbo || !source.width || !source.height) {
+  if (!source.valid || !source.source_fbo || !source.source_texture || !source.width ||
+      !source.height) {
     return false;
   }
-  auto& gl = GetFunctions();
-  GLint prev_active_tex = GL_TEXTURE0;
-  gl.GetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
-  GLboolean prev_scissor_enabled = gl.IsEnabled(GL_SCISSOR_TEST);
-  GLint prev_scissor_box[4] = {};
-  gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, prev_scissor_box);
-  GLint prev_color_mask[4] = {};
-  gl.GetIntegerv(0x0C23 /* GL_COLOR_WRITEMASK */, prev_color_mask);
-  GLint prev_framebuffer = 0;
-  gl.GetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &prev_framebuffer);
-
-  const bool float_format = source.internal_format == GL_RG16F;
-  const GLenum internal_format = float_format ? GL_RG16F : GL_RGBA8;
-  const GLenum upload_format = float_format ? GL_RG : GL_RGBA;
-  const GLenum upload_type = float_format ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
-
-  const bool created = texture.EnsureCreated();
-  if (!created) {
-    gl.ActiveTexture(GLenum(prev_active_tex));
+  const uint32_t target_width = source.texture_width ? source.texture_width : source.width;
+  const uint32_t target_height = source.texture_height ? source.texture_height : source.height;
+  if (texture.target() != GL_TEXTURE_2D_ARRAY) {
     return false;
   }
-  if ((texture.uploaded_level_mask() & 1u) == 0) {
-    gl.ActiveTexture(GLenum(GL_TEXTURE0 + kScratchTextureUnit));
-    gl.BindTexture(texture.target(), texture.name());
-    bool allocated = false;
-    if (texture.target() == GL_TEXTURE_2D_ARRAY) {
-      gl.TexImage3D(GL_TEXTURE_2D_ARRAY, 0, internal_format, GLsizei(source.width),
-                    GLsizei(source.height), 1, 0, upload_format, upload_type, nullptr);
-      allocated = true;
-    } else if (texture.target() == GL_TEXTURE_2D) {
-      gl.TexImage2D(GL_TEXTURE_2D, 0, internal_format, GLsizei(source.width),
-                    GLsizei(source.height), 0, upload_format, upload_type, nullptr);
-      allocated = true;
-    }
-    if (!allocated || gl.GetError() != GL_NO_ERROR) {
-      REXGPU_ERROR("GLES texture cache: failed to allocate the GPU-resolved texture");
-      gl.ActiveTexture(GLenum(prev_active_tex));
-      return false;
-    }
-  }
-  if (!swap_blit_framebuffer_) {
-    gl.GenFramebuffers(1, &swap_blit_framebuffer_);
-    if (!swap_blit_framebuffer_) {
-      REXGPU_ERROR("GLES texture cache: failed to create the swap blit framebuffer");
-      gl.ActiveTexture(GLenum(prev_active_tex));
-      return false;
-    }
-  }
-  gl.BindFramebuffer(GL_FRAMEBUFFER, swap_blit_framebuffer_);
-  if (texture.target() == GL_TEXTURE_2D_ARRAY) {
-    gl.FramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture.name(), 0, 0);
-  } else {
-    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture.target(),
-                            texture.name(), 0);
-  }
-  if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      REXGPU_WARN("GLES texture cache: GPU-resolved destination framebuffer is incomplete");
-    }
-    gl.BindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_framebuffer));
-    gl.ActiveTexture(GLenum(prev_active_tex));
-    return false;
-  }
-  while (gl.GetError() != GL_NO_ERROR) {
-  }
-  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, source.source_fbo);
-  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, swap_blit_framebuffer_);
-  gl.Disable(GL_SCISSOR_TEST);
-  gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  gl.BlitFramebuffer(0, 0, GLint(source.width), GLint(source.height), 0, 0, GLint(source.width),
-                     GLint(source.height), GL_COLOR_BUFFER_BIT, GL_NEAREST);
-  const GLenum blit_error = gl.GetError();
-  gl.BindFramebuffer(GL_FRAMEBUFFER, GLuint(prev_framebuffer));
-  gl.ColorMask(GLboolean(prev_color_mask[0]), GLboolean(prev_color_mask[1]),
-               GLboolean(prev_color_mask[2]), GLboolean(prev_color_mask[3]));
-  gl.Scissor(prev_scissor_box[0], prev_scissor_box[1], prev_scissor_box[2], prev_scissor_box[3]);
-  if (prev_scissor_enabled) {
-    gl.Enable(GL_SCISSOR_TEST);
-  } else {
-    gl.Disable(GL_SCISSOR_TEST);
-  }
-  gl.ActiveTexture(GLenum(prev_active_tex));
-  if (blit_error != GL_NO_ERROR) {
-    static bool logged_blit = false;
-    if (!logged_blit) {
-      logged_blit = true;
-      REXGPU_WARN("GLES texture cache: GPU-resolved materialize blit failed (0x{:X}) for {}x{}",
-                  uint32_t(blit_error), source.width, source.height);
-    }
-    return false;
-  }
-
-  texture.SetUploadedLevelCount(1);
-  texture.MarkLevelUploaded(0);
-  texture.SetBaseSize(source.width, source.height);
-  texture.SetHostMemoryUsageFromCache(uint64_t(source.width) * source.height * 4);
-  return true;
-}
-
-bool GlesTextureCache::UpdateSwapTextureFromGpuResolved(uint32_t address, uint32_t width,
-                                                        uint32_t height,
-                                                        xenos::TextureFormat format,
-                                                        GLuint source_fbo) {
-  if (!IsSwapTextureRange(address, width, height, format) || !source_fbo || !width || !height) {
-    return false;
-  }
-  const auto& regs = register_file();
-  xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(0);
-  TextureKey key;
-  BindingInfoFromFetchConstant(fetch, key, nullptr);
-  GlesTexture* texture = static_cast<GlesTexture*>(FindOrCreateTexture(key));
-  if (!texture) {
-    return false;
-  }
-  GpuResolvedImage source;
-  source.source_fbo = source_fbo;
-  source.address = address;
-  source.width = width;
-  source.height = height;
-  source.format = format;
-  source.internal_format =
-      format == xenos::TextureFormat::k_16_16_FLOAT ? GL_RG16F : GL_RGBA8;
-  source.endianness = uint32_t(key.endianness);
-  source.valid = true;
-  if (!MaterializeGpuResolvedTexture(*texture, source)) {
-    return false;
-  }
-  texture->MarkAsUsed();
-  MakeTextureUpToDateAndWatch(*texture);
+  // The resolved image texture is a single-layer 2D array owned by the render
+  // target cache. Guest 2D textures are sampled as sampler2DArray, so it can be
+  // used directly as the cache texture - no blit or duplicate storage needed.
+  texture.AttachResolvedTexture(source.source_texture, target_width, target_height);
+  texture.SetHostMemoryUsageFromCache(0);
   return true;
 }
 
@@ -909,7 +798,7 @@ bool GlesTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, b
     GpuResolvedImage resolved;
     if (FindGpuResolvedImage(key.base_page << 12, key.GetWidth(), key.GetHeight(), key.format,
                              uint32_t(key.endianness), resolved) &&
-        MaterializeGpuResolvedTexture(gles_texture, resolved)) {
+        AttachGpuResolvedTexture(gles_texture, resolved)) {
       gles_texture.LogAction("Loaded (GPU resolve)");
       return true;
     }

@@ -258,6 +258,9 @@ void SpirvShaderTranslator::StartTranslation() {
   spv::Id type_float4_array_6 =
       builder_->makeArrayType(type_float4_, builder_->makeUintConstant(6), sizeof(float) * 4);
   builder_->addDecoration(type_float4_array_6, spv::DecorationArrayStride, sizeof(float) * 4);
+  spv::Id type_float4_array_32 =
+      builder_->makeArrayType(type_float4_, builder_->makeUintConstant(32), sizeof(float) * 4);
+  builder_->addDecoration(type_float4_array_32, spv::DecorationArrayStride, sizeof(float) * 4);
   spv::Id type_uint4_array_2 =
       builder_->makeArrayType(type_uint4_, builder_->makeUintConstant(2), sizeof(uint32_t) * 4);
   builder_->addDecoration(type_uint4_array_2, spv::DecorationArrayStride, sizeof(uint32_t) * 4);
@@ -316,6 +319,8 @@ void SpirvShaderTranslator::StartTranslation() {
       {"edram_rt_keep_mask", offsetof(SystemConstants, edram_rt_keep_mask), type_uint4_array_2},
       {"edram_rt_clamp", offsetof(SystemConstants, edram_rt_clamp), type_float4_array_4},
       {"edram_blend_constant", offsetof(SystemConstants, edram_blend_constant), type_float4_},
+      {"texture_fetch_size_reciprocal",
+       offsetof(SystemConstants, texture_fetch_size_reciprocal), type_float4_array_32},
   };
   id_vector_temp_.clear();
   id_vector_temp_.reserve(rex::countof(system_constants));

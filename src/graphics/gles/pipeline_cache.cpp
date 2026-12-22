@@ -208,6 +208,8 @@ bool GlesPipelineCache::Initialize() {
   features_.fragment_shader_sample_interlock = false;
   features_.demote_to_helper_invocation = false;
   features_.sample_rate_shading = false;
+  features_.texture_fetch_size_reciprocal = GetGlesSettings().fetch_size_reciprocal;
+  features_.implicit_texture_lod = GetGlesSettings().implicit_texture_lod;
 
   shader_translator_ = std::make_unique<SpirvShaderTranslator>(
       features_, false, false, false, draw_resolution_scale_x_, draw_resolution_scale_y_);

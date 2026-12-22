@@ -274,6 +274,22 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
     }
     return nullptr;
   }
+#elif REX_PLATFORM_LINUX
+  // Linux kernels before 4.17 (for example the 4.4 kernel on the R36S)
+  // silently ignore MAP_FIXED_NOREPLACE: mmap treats the address as a hint and
+  // can return an unrelated address, which the fallback below then mistakes
+  // for a successful commit. Guest arena views are already mapped, so commit
+  // or re-protect an existing range with mprotect instead. This also restores
+  // write access to pages that were previously guard pages (PROT_NONE).
+  if (base_address != nullptr &&
+      (allocation_type == AllocationType::kCommit ||
+       allocation_type == AllocationType::kReserveCommit) &&
+      IsRangeFullyMapped(base_address, length)) {
+    if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
+      return base_address;
+    }
+    return nullptr;
+  }
 #endif
 
   int flags = MAP_PRIVATE | MAP_ANONYMOUS;

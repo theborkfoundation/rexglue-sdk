@@ -108,6 +108,8 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   };
 
   bool PerformTransfers();
+  void PerformTransfer(GlesRenderTarget* source, GlesRenderTarget* dest,
+                       const Transfer& transfer);
   void BindDrawFramebuffer(RenderTarget* const* render_targets);
   void DestroyRenderTarget(GlesRenderTarget* render_target);
 
@@ -123,8 +125,14 @@ class GlesRenderTargetCache final : public RenderTargetCache {
 
   struct GpuResolvedImage {
     uint32_t address = 0;
+    // Logical guest destination dimensions (used to match texture fetch
+    // constants).
     uint32_t width = 0;
     uint32_t height = 0;
+    // Actual GL texture dimensions (the logical dimensions divided by the
+    // render downscale when downscaled resolves are enabled).
+    uint32_t texture_width = 0;
+    uint32_t texture_height = 0;
     xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
     uint32_t endianness = 0;
     GLenum internal_format = GL_RGBA8;
@@ -140,8 +148,7 @@ class GlesRenderTargetCache final : public RenderTargetCache {
   bool RenderGpuResolveCopy(GpuResolvedImage& image, GLuint source_texture,
                             uint32_t source_width, uint32_t source_height,
                             float source_origin_x, float source_origin_y,
-                            float source_scale_x, float source_scale_y, uint32_t width,
-                            uint32_t height, bool swap_rb);
+                            float source_scale_x, float source_scale_y, bool swap_rb);
 
   const memory::Memory& memory_;
   uint32_t max_width_ = 0;

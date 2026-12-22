@@ -59,6 +59,10 @@ class GlesTextureCache final : public TextureCache {
     uint32_t uploaded_level_mask() const { return uploaded_level_mask_; }
     void MarkLevelUploaded(uint32_t level) { uploaded_level_mask_ |= (1u << level); }
     void SetUploadedLevelCount(uint32_t level_count);
+    // Alias the cache entry to a GL texture owned by the render target cache
+    // (a GPU-resolved image) instead of allocating and blitting into a private
+    // texture. The shared texture must be GL_TEXTURE_2D_ARRAY with one layer.
+    void AttachResolvedTexture(GLuint name, uint32_t width, uint32_t height);
     // Actual uploaded base level dimensions (may be smaller than the guest
     // texture dimensions when GLES_MAX_TEXTURE_SIZE decode downscaling is on).
     uint32_t base_width() const { return base_width_; }
@@ -73,6 +77,7 @@ class GlesTextureCache final : public TextureCache {
    private:
     GLenum target_ = 0;
     GLuint name_ = 0;
+    bool owns_name_ = true;
     uint32_t uploaded_level_mask_ = 0;
     uint32_t base_width_ = 0;
     uint32_t base_height_ = 0;
@@ -106,8 +111,12 @@ class GlesTextureCache final : public TextureCache {
     GLuint source_texture = 0;
     GLenum internal_format = GL_RGBA8;
     uint32_t address = 0;
+    // Logical guest destination dimensions (matching texture fetch constants).
     uint32_t width = 0;
     uint32_t height = 0;
+    // Actual GL image dimensions (downscaled by render_downscale when enabled).
+    uint32_t texture_width = 0;
+    uint32_t texture_height = 0;
     xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
     // Endianness the destination texture is resolved with; a texture fetch
     // constant for this range expects the same endianness for the host layout
@@ -122,7 +131,8 @@ class GlesTextureCache final : public TextureCache {
   void RegisterGpuResolvedImage(uint32_t address, uint32_t width, uint32_t height,
                                 xenos::TextureFormat format, uint32_t endianness,
                                 GLenum internal_format, GLuint source_fbo,
-                                GLuint source_texture);
+                                GLuint source_texture, uint32_t texture_width,
+                                uint32_t texture_height);
   // Finds a registered GPU-resolved image matching the guest texture key.
   bool FindGpuResolvedImage(uint32_t address, uint32_t width, uint32_t height,
                             xenos::TextureFormat format, uint32_t endianness,
@@ -136,13 +146,6 @@ class GlesTextureCache final : public TextureCache {
   // resolve copy can stay entirely on the GPU as the presented image.
   bool IsSwapTextureRange(uint32_t address, uint32_t width, uint32_t height,
                           xenos::TextureFormat format) const;
-  // True if a texture cache entry for the swap fetch constant already exists.
-  bool HasSwapTextureEntry(uint32_t address, uint32_t width, uint32_t height,
-                           xenos::TextureFormat format) const;
-  // Blits a GPU-resolved image (attached to source_fbo) into the swap texture
-  // and marks it up to date without a CPU readback/decode.
-  bool UpdateSwapTextureFromGpuResolved(uint32_t address, uint32_t width, uint32_t height,
-                                        xenos::TextureFormat format, GLuint source_fbo);
 
   // Applies a guest-to-host swizzle to the currently bound texture object.
   static void ApplySwizzle(GLenum target, uint32_t host_swizzle);
@@ -186,7 +189,7 @@ class GlesTextureCache final : public TextureCache {
                    uint32_t level_base, bool packed, std::vector<uint8_t>& data_out,
                    uint32_t& width_out, uint32_t& height_out, uint32_t& depth_out);
 
-  bool MaterializeGpuResolvedTexture(GlesTexture& texture, const GpuResolvedImage& source);
+  bool AttachGpuResolvedTexture(GlesTexture& texture, const GpuResolvedImage& source);
 
   memory::Memory& memory_;
   std::vector<GpuResolvedImage> gpu_resolved_images_;
@@ -201,7 +204,6 @@ class GlesTextureCache final : public TextureCache {
   // R36S) added several milliseconds per frame.
   std::vector<uint8_t> decode_staging_;
   std::unordered_map<SamplerParameters, GLuint, SamplerParameters::Hasher> samplers_;
-  GLuint swap_blit_framebuffer_ = 0;
 };
 
 }  // namespace rex::graphics::gles

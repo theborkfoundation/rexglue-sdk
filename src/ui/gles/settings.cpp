@@ -31,8 +31,8 @@ REXCVAR_DEFINE_BOOL(gles_relax_nan, true, "GPU/GLES",
     .lifecycle(Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_INT32(gles_render_downscale, 1, "GPU/GLES",
-                     "Internal EDRAM render resolution downscale (1, 2 or 4)")
-    .range(1, 4)
+                     "Internal EDRAM render resolution downscale (1, 2, 4, 8 or 16)")
+    .range(1, 16)
     .lifecycle(Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(gles_max_texture_size, 0, "GPU/GLES",
                      "Nearest-downsample decoded RGBA8 textures to this maximum axis (0 = off)")
@@ -57,6 +57,9 @@ REXCVAR_DEFINE_BOOL(gles_log_render_targets, false, "GPU/GLES",
     .lifecycle(Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(gles_no_gpu_resolve, false, "GPU/GLES",
                     "Use the CPU resolve path instead of the GPU resolve path")
+    .lifecycle(Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gles_downscale_resolves, true, "GPU/GLES",
+                    "Resolve color GPU-side targets at the render-downscale resolution")
     .lifecycle(Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(gles_log_resolves, false, "GPU/GLES",
                     "Log CPU resolve fallback shapes")
@@ -103,6 +106,24 @@ REXCVAR_DEFINE_BOOL(gles_log_draw_textures, false, "GPU/GLES",
     .lifecycle(Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(gles_log_vfetch_verts, false, "GPU/GLES",
                     "Log the first vertices of each vertex fetch")
+    .lifecycle(Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gles_implicit_texture_lod, true, "GPU/GLES",
+                    "Use implicit-LOD texture() sampling for computed-LOD fetches instead of "
+                    "shader-computed gradients and textureGrad()")
+    .lifecycle(Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gles_fetch_specialization, true, "GPU/GLES",
+                    "Specialize texture fetch translations for all-unsigned/all-signed fetch "
+                    "constants (one texture binding, no signedness switch)")
+    .lifecycle(Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gles_fetch_bias_zero, true, "GPU/GLES",
+                    "Specialize fetch constants with zero LOD/exponent bias to omit the bias "
+                    "handling")
+    .lifecycle(Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gles_fetch_size_reciprocal, true, "GPU/GLES",
+                    "Use precomputed reciprocal texture sizes for normalized coordinate offsets")
+    .lifecycle(Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gles_gpu_profile, false, "GPU/GLES",
+                    "Synchronize after each draw and log per-program GPU time")
     .lifecycle(Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(gles_profile_draws, false, "GPU/GLES",
                     "Profile per-draw state and submission costs")
@@ -278,6 +299,7 @@ const GlesSettings& GetGlesSettings() {
     s.log_write_watch = REXCVAR_GET(gles_log_write_watch);
     s.log_render_targets = REXCVAR_GET(gles_log_render_targets);
     s.no_gpu_resolve = REXCVAR_GET(gles_no_gpu_resolve);
+    s.downscale_resolves = REXCVAR_GET(gles_downscale_resolves);
     s.log_resolves = REXCVAR_GET(gles_log_resolves);
     s.green_rt = REXCVAR_GET(gles_green_rt);
     s.log_textures = REXCVAR_GET(gles_log_textures);
@@ -296,6 +318,11 @@ const GlesSettings& GetGlesSettings() {
     s.log_draw_textures = REXCVAR_GET(gles_log_draw_textures);
     s.log_vfetch_verts = REXCVAR_GET(gles_log_vfetch_verts);
     s.profile_draws = REXCVAR_GET(gles_profile_draws);
+    s.gpu_profile = REXCVAR_GET(gles_gpu_profile);
+    s.implicit_texture_lod = REXCVAR_GET(gles_implicit_texture_lod);
+    s.fetch_specialization = REXCVAR_GET(gles_fetch_specialization);
+    s.fetch_bias_zero = REXCVAR_GET(gles_fetch_bias_zero);
+    s.fetch_size_reciprocal = REXCVAR_GET(gles_fetch_size_reciprocal);
     s.stats_overlay = REXCVAR_GET(gles_stats_overlay);
     s.check_gl_errors = REXCVAR_GET(gles_check_gl_errors);
     s.disable_uniform_cache = REXCVAR_GET(gles_disable_uniform_cache);

@@ -83,6 +83,8 @@ const SystemConstantUniform kSystemConstantUniforms[] = {
     {"edram_rt_clamp", offsetof(SystemConstants, edram_rt_clamp), SystemConstantType::kVec4Array, 4},
     {"edram_blend_constant", offsetof(SystemConstants, edram_blend_constant),
      SystemConstantType::kVec4, 1},
+    {"texture_fetch_size_reciprocal",
+     offsetof(SystemConstants, texture_fetch_size_reciprocal), SystemConstantType::kVec4Array, 32},
 };
 
 static_assert(sizeof(kSystemConstantUniforms) / sizeof(kSystemConstantUniforms[0]) ==

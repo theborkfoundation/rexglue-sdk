@@ -38,7 +38,25 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
     // prototyping stage (easier to do small granular updates with an
     // incremental counter).
-    static constexpr uint32_t kVersion = 12;
+    static constexpr uint32_t kVersion = 13;
+
+    // Texture fetch specialization hints for the GLES backend. Shaders are
+    // normally translated with runtime signedness/swizzle handling; when the
+    // backend knows that every texture fetch constant used by the shader has
+    // certain properties, it can request a smaller specialized translation.
+    enum FetchSpecialization : uint32_t {
+      kFetchSpecialization_None = 0,
+      // Low bits: two bits per unique texture fetch constant used by the
+      // shader, in ascending fetch constant index order:
+      // - bit 0: 1 if all four swizzled components are TextureSign::kSigned,
+      //   0 if all unsigned;
+      // - bit 1: 1 if the fetch constant word 4 has zero LOD bias and zero
+      //   result exponent bias (bits 12:21 clear).
+      kFetchSpecialization_PerFetchMask = (1u << 14) - 1,
+      // Set when the translation has fetch specializations (only fully
+      // unsigned or fully signed texture fetch constants are supported).
+      kFetchSpecialization_Enabled = 1u << 14,
+    };
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -75,6 +93,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
       Shader::HostVertexShaderType host_vertex_shader_type : Shader::kHostVertexShaderTypeBitCount;
       // For domain host vertex shader types only, xenos::TessellationMode.
       uint32_t tessellation_mode : 2;
+      uint32_t fetch_specialization : 15;
     } vertex;
     struct PixelShaderModification {
       // uint32_t 0.
@@ -93,6 +112,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
       uint32_t param_gen_point : 1;
       // For host render targets - depth / stencil output mode.
       DepthStencilMode depth_stencil_mode : 3;
+      uint32_t fetch_specialization : 15;
     } pixel;
     uint64_t value = 0;
 
@@ -312,6 +332,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t vertex_index_max;
     float tessellation_factor_range_min;
     float tessellation_factor_range_max;
+
+    // Reciprocal width/height/depth (+1) of each texture fetch constant, for
+    // normalized coordinate offsets without a shader-side division (GLES).
+    // Component 3 is unused (set to 1).
+    float texture_fetch_size_reciprocal[32][4];
   };
 
   enum ConstantBuffer : uint32_t {
@@ -433,6 +458,18 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // Whether dFdxCoarse/dFdyCoarse (GL_ARB_derivative_control, GLSL ES 3.20)
     // are available; otherwise plain dFdx/dFdy are used.
     bool derivative_control = true;
+
+    // Use SystemConstants::texture_fetch_size_reciprocal for normalized
+    // texture coordinate offsets instead of extracting the size from the
+    // fetch constant and dividing in the shader.
+    bool texture_fetch_size_reciprocal = false;
+
+    // For pixel shader texture fetches with computed LOD and no explicit
+    // register gradients (except stacked/3D textures, which need explicit
+    // gradients for manual layer filtering), use implicit LOD sampling
+    // (texture()) instead of computing dFdx/dFdy in the shader and sampling
+    // with textureGrad().
+    bool implicit_texture_lod = false;
   };
 
   SpirvShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
@@ -549,6 +586,66 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
   Modification GetSpirvShaderModification() const {
     return Modification(current_translation().modification());
+  }
+
+  uint32_t GetFetchSpecialization() const {
+    // Specialization relies on the swizzle being applied via the image view, so
+    // that the sampled components can be used directly without shader-side
+    // per-component signedness handling.
+    if (!features_.image_view_format_swizzle) {
+      return 0;
+    }
+    Modification modification = GetSpirvShaderModification();
+    return is_vertex_shader() ? modification.vertex.fetch_specialization
+                              : modification.pixel.fetch_specialization;
+  }
+
+  bool IsFetchSpecializationEnabled() const {
+    return (GetFetchSpecialization() & Modification::kFetchSpecialization_Enabled) != 0;
+  }
+
+  // Returns the two specialization bits of the specified fetch constant (in a
+  // translation with fetch specialization enabled), or 0 if specialization is
+  // not enabled or the fetch constant is not used by the shader.
+  uint32_t GetFetchConstantSpecializationBits(uint32_t fetch_constant_index) const {
+    const uint32_t fetch_specialization = GetFetchSpecialization();
+    if (!(fetch_specialization & Modification::kFetchSpecialization_Enabled)) {
+      return 0;
+    }
+    uint32_t position = 0;
+    for (uint32_t fetch_constant = 0; fetch_constant < xenos::kTextureFetchConstantCount;
+         ++fetch_constant) {
+      bool used = false;
+      for (const Shader::TextureBinding& binding : current_shader().texture_bindings()) {
+        if (binding.fetch_constant == fetch_constant) {
+          used = true;
+          break;
+        }
+      }
+      if (!used) {
+        continue;
+      }
+      if (fetch_constant == fetch_constant_index) {
+        return (fetch_specialization >> (2 * position)) & 3;
+      }
+      ++position;
+      if (position >= 7) {
+        break;
+      }
+    }
+    return 0;
+  }
+
+  // Whether the specified fetch constant (in a translation with fetch
+  // specialization enabled) is fully signed rather than fully unsigned.
+  bool IsFetchConstantSpecializedSigned(uint32_t fetch_constant_index) const {
+    return (GetFetchConstantSpecializationBits(fetch_constant_index) & 1) != 0;
+  }
+
+  // Whether the specified fetch constant's LOD bias and result exponent bias
+  // are known to be zero and can be omitted from the translation.
+  bool IsFetchConstantSpecializedBiasZero(uint32_t fetch_constant_index) const {
+    return (GetFetchConstantSpecializationBits(fetch_constant_index) & 2) != 0;
   }
 
   bool IsSpirvVertexShader() const {
@@ -730,18 +827,21 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // set internally, optionally doing linear interpolation between the an
   // existing value and the new one (the result location may be the same as for
   // the first lerp endpoint, but not across signedness).
+  // fetch_signedness_specialization: 0 = generic (both unsigned and signed
+  // possible at runtime), 1 = fully unsigned, 2 = fully signed.
   void SampleTexture(spv::Builder::TextureParameters& texture_parameters,
                      spv::ImageOperandsMask image_operands_mask, spv::Id image_unsigned,
                      spv::Id image_signed, spv::Id sampler, spv::Id is_any_unsigned,
                      spv::Id is_any_signed, spv::Id& result_unsigned_out,
                      spv::Id& result_signed_out, spv::Id lerp_factor = spv::NoResult,
                      spv::Id lerp_first_unsigned = spv::NoResult,
-                     spv::Id lerp_first_signed = spv::NoResult);
+                     spv::Id lerp_first_signed = spv::NoResult,
+                     uint32_t fetch_signedness_specialization = 0);
   // `texture_parameters` need to be set up except for `sampler`, which will be
   // set internally.
   spv::Id QueryTextureLod(spv::Builder::TextureParameters& texture_parameters,
                           spv::Id image_unsigned, spv::Id image_signed, spv::Id sampler,
-                          spv::Id is_all_signed);
+                          spv::Id is_all_signed, uint32_t fetch_signedness_specialization = 0);
 
   spv::Id LoadMsaaSamplesFromFlags();
   // Whether it's possible and worth skipping running the translated shader for
@@ -918,6 +1018,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantEdramRTKeepMask,
     kSystemConstantEdramRTClamp,
     kSystemConstantEdramBlendConstant,
+    kSystemConstantTextureFetchSizeReciprocal,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;

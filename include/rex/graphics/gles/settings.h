@@ -35,6 +35,9 @@ struct GlesSettings {
   bool log_write_watch = false;
   bool log_render_targets = false;
   bool no_gpu_resolve = false;
+  // Resolve GPU-side targets at the render-downscale resolution instead of
+  // expanding them back to the full logical guest resolution.
+  bool downscale_resolves = true;
   bool log_resolves = false;
   bool green_rt = false;
   bool log_textures = false;
@@ -55,6 +58,11 @@ struct GlesSettings {
   bool log_draw_textures = false;
   bool log_vfetch_verts = false;
   bool profile_draws = false;
+  bool gpu_profile = false;
+  bool implicit_texture_lod = true;
+  bool fetch_specialization = true;
+  bool fetch_bias_zero = true;
+  bool fetch_size_reciprocal = true;
   bool stats_overlay = false;
   bool check_gl_errors = false;
   bool disable_uniform_cache = false;

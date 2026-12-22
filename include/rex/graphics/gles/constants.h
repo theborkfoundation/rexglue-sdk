@@ -55,6 +55,6 @@ struct SystemConstantUniform {
 };
 
 extern const SystemConstantUniform kSystemConstantUniforms[];
-inline constexpr uint32_t kSystemConstantUniformCount = 36;
+inline constexpr uint32_t kSystemConstantUniformCount = 37;
 
 }  // namespace rex::graphics::gles
